@@ -12,9 +12,14 @@ Analog Devices Software License Agreement.
 #include "stm32f4xx_hal.h"
 #include "cli.h"
 #include "adc.h"
+#include "ina3221.h"
 
 
 volatile float BattVoltage;
+
+INA3221_Handle_t ina3221;
+INA3221_ChannelData_t ch1_data;
+
 /* Functions that used to initialize MCU platform */
 uint32_t MCUPlatformInit(void *pCfg);
 
@@ -52,20 +57,10 @@ cli_command_t CliCmdTable[] = {
 #define CLI_COMMANDS_SIZE (sizeof(CliCmdTable) / sizeof(cli_command_t))
 
 #define DELAY   (uint32_t)5000u
-void PrintVoltage(void)
-{
-  static uint32_t time = 0;
-  char msg[64];
+void INA3221_Config(void);
+void INA3221_Routine(void);
+void PrintVoltage(void);
 
-  if( (HAL_GetTick() - time) < DELAY )
-    return;
-  time = HAL_GetTick();
-  BattVoltage = Get_Battery_Voltage();
-
-  // Пример форматированного вывода (можно подставить HAL_GetTick())
-  snprintf(msg, sizeof(msg), "Voltage: %f.3\r\n", BattVoltage);
-  uart_send_str(msg);
-}
 
 int main(void)
 {
@@ -75,6 +70,7 @@ int main(void)
 
   AD5940_MCUResourceInit(0);    /* Initialize resources that AD5940 use, like SPI/GPIO/Interrupt. */
   MX_ADC1_Init();
+  INA3221_Config();
   CliInit(CliCmdTable, CLI_COMMANDS_SIZE);
   printf("Hello AD5940-Build Time:%s\n",__TIME__);
 
@@ -84,6 +80,7 @@ int main(void)
   {
     cli_process();
     PrintVoltage();
+    INA3221_Routine();
   }
 
 //  AD5940_Main();
@@ -288,6 +285,61 @@ static void CmdStm32_LoadOn(int argc, char *argv[])
 {
   uart_send_str("CmdStm32_LoadOn\r\n");
   ChargeLoadSwitch(false);
+}
+// ----------------------------------------------------------------------------
+void PrintVoltage(void)
+{
+  static uint32_t time = 0;
+  char msg[64];
+
+  if( (HAL_GetTick() - time) < DELAY )
+    return;
+  time = HAL_GetTick();
+  BattVoltage = Get_Battery_Voltage();
+
+  // Пример форматированного вывода (можно подставить HAL_GetTick())
+  snprintf(msg, sizeof(msg), "Voltage: %.3f\r\n", BattVoltage);
+  uart_send_str(msg);
+}
+// ----------------------------------------------------------------------------
+void INA3221_Config(void)
+{
+  // SystemClock_Config(); — ваша функция настройки тактирования (HSI/HSE + PLL) 
+
+  INA3221_Config_t ina_cfg = {
+      .i2c_addr     = INA3221_I2C_ADDR_GND,   // A0 -> GND (0x40) 
+      .i2c_clock_hz = 100000U,                // 100 кГц (можно поставить 400000U) 
+      .averaging    = INA3221_AVG_16,         // Усреднение по 16 выборкам 
+      .shunt_mohm   = {100.0f, 100.0f, 100.0f}, // Шунты 100 мОм на всех каналах 
+      .ch_enable    = {true, true, true}      // Все 3 канала включены 
+  };
+
+  if (INA3221_Init(&ina3221, &ina_cfg) != HAL_OK) {
+    // Ошибка инициализации: датчик не найден или не совпал Chip ID 
+    while (1) {
+    }
+  }
+}
+// ----------------------------------------------------------------------------
+void INA3221_Routine(void)
+{
+  static uint32_t time = 0;
+  char msg[100];
+
+  if( (HAL_GetTick() - time) < DELAY )
+    return;
+  time = HAL_GetTick();
+
+  if (INA3221_ReadChannelAll(&ina3221, INA3221_CH1, &ch1_data) == HAL_OK) {
+      // Доступны значения:
+      snprintf(msg, sizeof(msg), "bus_volt: %.3f; shunt_volt: %.3f; current: %.3f; power: %.3f\r\n",
+       ch1_data.bus_voltage_v,    //— напряжение, В
+       ch1_data.shunt_voltage_mv, //— падение на шунте, мВ
+       ch1_data.current_a,        //— ток (со знаком +/-), А
+       ch1_data.power_w          //— мощность, Вт
+       );
+    uart_send_str(msg);
+  }
 }
 // ----------------------------------------------------------------------------
 /**
