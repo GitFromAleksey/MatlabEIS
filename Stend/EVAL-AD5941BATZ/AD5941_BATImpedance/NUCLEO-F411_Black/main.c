@@ -14,8 +14,44 @@ Analog Devices Software License Agreement.
 #include "adc.h"
 #include "ina3221.h"
 
+typedef enum
+{
+  WM_INIT       = 0,
+  WM_RELAX      = 1,
+  WM_CALIB_ON   = 2,
+  WM_EIS_ON     = 3,
+  WM_CHARGE     = 4,
+  WM_DISCHARGE  = 5,
+  WM_SIZE
+} work_mode_t;
 
-volatile float BattVoltage;
+const char* WorkModeStr[WM_SIZE] = 
+{
+  "WM_INIT",
+  "WM_RELAX",
+  "WM_CALIB_ON",
+  "WM_EIS_ON",
+  "WM_CHARGE",
+  "WM_DISCHARGE"
+};
+
+typedef struct
+{
+  work_mode_t work_mode;
+  float current;
+  float voltage;
+  float power;
+  float shunt_volt;
+  float hi_voltage;
+  float lo_voltage;
+  float min_chrg_current;
+} actual_data_t;
+
+#define HI_VOLTAGE_DEFAULT    4.2f
+#define LO_VOLTAGE_DEFAULT    3.2f
+#define MIN_CHRG_CURRENT      0.005f
+
+volatile actual_data_t ActualData;
 
 INA3221_Handle_t ina3221;
 INA3221_ChannelData_t ch1_data;
@@ -64,6 +100,12 @@ void PrintVoltage(void);
 
 int main(void)
 {
+  memset((void*)&ActualData, 0, sizeof(actual_data_t));
+  ActualData.work_mode = WM_INIT;
+  ActualData.hi_voltage = HI_VOLTAGE_DEFAULT;
+  ActualData.lo_voltage = LO_VOLTAGE_DEFAULT;
+  ActualData.min_chrg_current = MIN_CHRG_CURRENT;
+
   MCUPlatformInit(0);
   
   HAL_Delay(100); // Пауза, чтобы AD5941 успела стартовать
@@ -81,6 +123,32 @@ int main(void)
     cli_process();
     PrintVoltage();
     INA3221_Routine();
+    
+    switch(ActualData.work_mode)
+    {
+      case WM_CHARGE:
+        if(ActualData.voltage > ActualData.hi_voltage)
+        {
+          CmdStm32_BattEisOn(0, NULL);
+          uart_send_str("Charge off by lo voltage\r\n");
+        }
+        if(fabs(ActualData.current) < ActualData.min_chrg_current)
+        {
+          CmdStm32_BattEisOn(0, NULL);
+          uart_send_str("Charge off by lo current\r\n");
+        }
+        break;
+      case WM_DISCHARGE:
+        if(ActualData.voltage < ActualData.lo_voltage)
+        {
+          CmdStm32_BattEisOn(0, NULL);
+          uart_send_str("DisCharge off by lo voltage\r\n");
+        }
+        break;
+      default:
+        break;
+    }
+
   }
 
 //  AD5940_Main();
@@ -249,27 +317,33 @@ static void CmdStatus(int argc, char *argv[]) {
 static void CmdAD5940_Main_Init(int argc, char *argv[])
 {
   uart_send_str("AD5940_Main_Init\r\n");
+  ActualData.work_mode = WM_INIT;
   AD5940_Main_Init();
 }
 // ----------------------------------------------------------------------------
 static void CmdAD5940_Main_Calib(int argc, char *argv[])
 {
   uart_send_str("CalibStart\r\n");
+  ActualData.work_mode = WM_CALIB_ON;
   AD5940_Main_Calib();
   uart_send_str("CalibStop\r\n");
+  ActualData.work_mode = WM_RELAX;
 }
 // ----------------------------------------------------------------------------
 static void CmdAD5940_Main_BatMeasure(int argc, char *argv[])
 {
   uart_send_str("BatMeasureStart\r\n");
+  ActualData.work_mode = WM_EIS_ON;
   AD5940_Main_BatMeasure();
   uart_send_str("BatMeasureStop\r\n");
+  ActualData.work_mode = WM_RELAX;
 }
 // ----------------------------------------------------------------------------
 static void CmdStm32_BattEisOn(int argc, char *argv[])
 {
   uart_send_str("CmdStm32_BattEisOn\r\n");
   BattEisSwitch(true);
+  ActualData.work_mode = WM_RELAX;
 }
 static void CmdStm32_BattEisOff(int argc, char *argv[])
 {
@@ -279,27 +353,48 @@ static void CmdStm32_BattEisOff(int argc, char *argv[])
 static void CmdStm32_ChargeOn(int argc, char *argv[])
 {
   uart_send_str("CmdStm32_ChargeOn\r\n");
+ 
+  BattEisSwitch(false);
+  HAL_Delay(100);
   ChargeLoadSwitch(true);
+  ActualData.work_mode = WM_CHARGE;
 }
 static void CmdStm32_LoadOn(int argc, char *argv[])
 {
   uart_send_str("CmdStm32_LoadOn\r\n");
+  BattEisSwitch(false);
   ChargeLoadSwitch(false);
+  ActualData.work_mode = WM_DISCHARGE;
 }
 // ----------------------------------------------------------------------------
 void PrintVoltage(void)
 {
   static uint32_t time = 0;
-  char msg[64];
+  char msg[500];
+
+  ActualData.voltage = Get_Battery_Voltage();
 
   if( (HAL_GetTick() - time) < DELAY )
     return;
   time = HAL_GetTick();
-  BattVoltage = Get_Battery_Voltage();
 
   // Пример форматированного вывода (можно подставить HAL_GetTick())
-  snprintf(msg, sizeof(msg), "Voltage: %.3f\r\n", BattVoltage);
-  uart_send_str(msg);
+//  snprintf(msg, sizeof(msg), "Voltage: %.3f\r\n", ActualData.voltage);
+//  uart_send_str(msg);
+    int i = (int)ActualData.work_mode;
+    snprintf(msg, sizeof(msg), 
+              "WorkMode: %s, bat_volt: %.3f, bat_cur: %.3f, power: %.3f, hi_volt: %.3f, lo_volt: %.3f, min_chrg_cur: %.3f\r\n", 
+                    WorkModeStr[ActualData.work_mode],
+                    ActualData.voltage,
+                    ActualData.current,
+                    ActualData.power,
+                    ActualData.hi_voltage,
+                    ActualData.lo_voltage,
+                    ActualData.min_chrg_current
+    );
+
+    uart_send_str(msg);
+  
 }
 // ----------------------------------------------------------------------------
 void INA3221_Config(void)
@@ -323,23 +418,30 @@ void INA3221_Config(void)
 // ----------------------------------------------------------------------------
 void INA3221_Routine(void)
 {
-  static uint32_t time = 0;
-  char msg[100];
+//  static uint32_t time = 0;
+//  char msg[100];
 
-  if( (HAL_GetTick() - time) < DELAY )
-    return;
-  time = HAL_GetTick();
-
-  if (INA3221_ReadChannelAll(&ina3221, INA3221_CH1, &ch1_data) == HAL_OK) {
-      // Доступны значения:
-      snprintf(msg, sizeof(msg), "bus_volt: %.3f; shunt_volt: %.3f; current: %.3f; power: %.3f\r\n",
-       ch1_data.bus_voltage_v,    //— напряжение, В
-       ch1_data.shunt_voltage_mv, //— падение на шунте, мВ
-       ch1_data.current_a,        //— ток (со знаком +/-), А
-       ch1_data.power_w          //— мощность, Вт
-       );
-    uart_send_str(msg);
+  if (INA3221_ReadChannelAll(&ina3221, INA3221_CH1, &ch1_data) == HAL_OK)
+  {
+    ActualData.shunt_volt = ch1_data.shunt_voltage_mv;
+    ActualData.current    = ch1_data.current_a;
+    ActualData.power      = ch1_data.power_w;
   }
+
+//  if( (HAL_GetTick() - time) < DELAY )
+//    return;
+//  time = HAL_GetTick();
+
+//  if (INA3221_ReadChannelAll(&ina3221, INA3221_CH1, &ch1_data) == HAL_OK) {
+//      // Доступны значения:
+//      snprintf(msg, sizeof(msg), "bus_volt: %.3f; shunt_volt: %.3f; current: %.3f; power: %.3f\r\n",
+//       ch1_data.bus_voltage_v,    //— напряжение, В
+//       ch1_data.shunt_voltage_mv, //— падение на шунте, мВ
+//       ch1_data.current_a,        //— ток (со знаком +/-), А
+//       ch1_data.power_w          //— мощность, Вт
+//       );
+//    uart_send_str(msg);
+//  }
 }
 // ----------------------------------------------------------------------------
 /**

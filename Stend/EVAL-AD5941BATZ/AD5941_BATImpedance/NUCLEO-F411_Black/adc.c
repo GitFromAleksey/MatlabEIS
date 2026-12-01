@@ -13,7 +13,7 @@ void Error_Handler(void);
 // Для R1 = 100 кОм, R2 = 200 кОм -> (100 + 200) / 200 = 1.5
 #define R1     26300.0f
 #define R2    100000.0f
-#define DIVIDER_RATIO    ((R1+R2)/R2)//1.50f
+#define DIVIDER_RATIO    ((R1+R2)/R2)//1.50f 1.2181818366391187369563444993386f//
 
 //float divider_ratio = DIVIDER_RATIO;
 
