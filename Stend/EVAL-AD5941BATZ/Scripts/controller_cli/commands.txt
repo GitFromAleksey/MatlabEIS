@@ -2,38 +2,34 @@ status
 SLEEP: 1
 adinit
 SLEEP: 1
+eisoff
+SLEEP: 1
+charge
+SLEEP: 300
+
 eison
-SLEEP: 10
+SLEEP: 30
 calib
 bateis
 eisoff
 SLEEP: 1
 load
-SLEEP: 900
+SLEEP: 300
+
 eison
-SLEEP: 10
+SLEEP: 30
 bateis
 eisoff
 SLEEP: 1
 load
-SLEEP: 900
+SLEEP: 300
+
 eison
-SLEEP: 10
+SLEEP: 30
 bateis
 eisoff
 SLEEP: 1
 load
-SLEEP: 900
-eison
-SLEEP: 10
-bateis
-eisoff
-SLEEP: 1
-load
-SLEEP: 900
-eison
-SLEEP: 10
-bateis
-eisoff
+SLEEP: 300
+
 charge
-SLEEP: 1800
