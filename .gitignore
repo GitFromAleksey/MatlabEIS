@@ -1,4 +1,5 @@
-*/venv/
+**/venv/
+/experiments/
 # KEIL files
 *.o
 *.d
