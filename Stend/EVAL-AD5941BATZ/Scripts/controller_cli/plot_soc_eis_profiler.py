@@ -10,166 +10,159 @@ from scipy.optimize import lsq_linear
 # =========================================================================
 # НАСТРОЙКИ
 # =========================================================================
-# Укажите имя файла лога или оставьте None для автоматического выбора самого свежего
+# Укажите конкретный файл лога или оставьте None для автоматического выбора самого свежего
 LOG_FILE = None
 
-# Параметр регуляризации Тихонова для DRT (чем больше, тем более гладкие пики)
+# Включить алгоритм горизонтальной симметрии относительно R0 (точки пересечения с осью X)
+APPLY_HORIZONTAL_SYMMETRY = True
+
+# Параметр регуляризации Тихонова для расчета DRT
 DRT_REG_PARAM = 0.02
 
 
 def find_latest_log():
+    """Находит самый свежий файл лога профилирования в текущей директории."""
     files = glob.glob("soc_eis_profile_*.txt")
     if not files:
         return None
-    files.sort(key=os.path.getmtime, reverse=True)
-    return files[0]
+    return max(files, key=os.path.getmtime)
 
 
-def parse_log_file(filepath):
-    """Разбирает лог-файл: извлекает телеметрию во времени и спектры EIS по уровням SoC."""
-    tel_timestamps = []
-    tel_modes = []
-    tel_volts = []
-    tel_curs = []
-    tel_powers = []
-
-    eis_datasets = {}  # {soc_int: {"freq": [], "real": [], "imag": []}}
-    current_eis_soc = None
-    in_bat_measure = False
-
-    # Регулярные выражения с явными группами захвата
-    re_time = re.compile(r"^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\]")
-    re_tel = re.compile(
+def parse_profile_log(filepath):
+    """Разбирает лог-файл: извлекает телеметрию (U, I, E, SoC) и все замеры EIS по уровням SoC."""
+    # Регулярные выражения с точными группами захвата
+    ts_pattern = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]")
+    telem_pattern = re.compile(
         r"WorkMode:\s*(\w+),\s*bat_volt:\s*([-+]?[\d.]+),\s*bat_cur:\s*([-+]?[\d.]+),\s*power:\s*([-+]?[\d.]+)"
     )
-    re_soc_header = re.compile(r"ЗАМЕР EIS ПРИ\s*(\d+)%\s*SoC")
-    re_eis_freq = re.compile(
+    eis_header_pattern = re.compile(r"ЗАМЕР EIS ПРИ\s*(\d+)%\s*SoC")
+    eis_freq_pattern = re.compile(
         r"Freq:\s*([\d.]+)\s*\(real,\s*image\)\s*=\s*,\s*([-+]?[\d.]+)\s*,\s*([-+]?[\d.]+)"
     )
 
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+    t_list, v_list, i_list, mode_list = [], [], [], []
+    eis_datasets = {}
+    current_soc = None
+    start_dt = None
+
+    with open(filepath, "r", encoding="utf-8") as f:
         for line in f:
-            line_clean = line.strip()
-            if not line_clean:
+            line = line.strip()
+            if not line:
                 continue
 
-            # 1. Извлекаем временную метку строки
-            t_match = re_time.search(line_clean)
-            dt_obj = None
-            if t_match:
-                try:
-                    dt_obj = datetime.strptime(t_match.group(1), "%Y-%m-%d %H:%M:%S.%f")
-                except ValueError:
-                    pass
+            # Извлекаем метку времени
+            ts_match = ts_pattern.search(line)
+            curr_dt = None
+            if ts_match:
+                curr_dt = datetime.strptime(ts_match.group(1), "%Y-%m-%d %H:%M:%S.%f")
+                if start_dt is None:
+                    start_dt = curr_dt
 
-            # 2. Проверяем телеметрию (U, I, P, WorkMode)
-            tel_match = re_tel.search(line_clean)
-            if tel_match and dt_obj is not None:
-                tel_timestamps.append(dt_obj)
-                tel_modes.append(tel_match.group(1))
-                tel_volts.append(float(tel_match.group(2)))
-                tel_curs.append(float(tel_match.group(3)))
-                tel_powers.append(float(tel_match.group(4)))
-
-            # 3. Отслеживаем заголовок блока EIS для конкретного SoC
-            soc_match = re_soc_header.search(line_clean)
-            if soc_match:
-                current_eis_soc = int(soc_match.group(1))
-                if current_eis_soc not in eis_datasets:
-                    eis_datasets[current_eis_soc] = {"freq": [], "real": [], "imag": []}
-                in_bat_measure = False
+            # Проверяем телеметрию
+            telem_match = telem_pattern.search(line)
+            if telem_match and curr_dt is not None:
+                elapsed_hours = (curr_dt - start_dt).total_seconds() / 3600.0
+                t_list.append(elapsed_hours)
+                mode_list.append(telem_match.group(1))
+                v_list.append(float(telem_match.group(2)))
+                i_list.append(float(telem_match.group(3)))
                 continue
 
-            # 4. Отслеживаем границы непосредственно замера батареи (игнорируя RcalVolt калибровки)
-            if "BatMeasureStart" in line_clean:
-                in_bat_measure = True
+            # Проверяем начало блока замера EIS для конкретного SoC
+            header_match = eis_header_pattern.search(line)
+            if header_match:
+                current_soc = int(header_match.group(1))
+                eis_datasets[current_soc] = {"freq": [], "real": [], "imag": []}
                 continue
-            if "BatMeasureStop" in line_clean:
-                in_bat_measure = False
-                continue
 
-            # 5. Считываем точки импеданса батареи
-            if in_bat_measure and current_eis_soc is not None:
-                eis_match = re_eis_freq.search(line_clean)
-                if eis_match:
-                    freq = float(eis_match.group(1))
-                    real = float(eis_match.group(2))
-                    imag = float(eis_match.group(3))
+            # Извлекаем точки частотного сканирования внутри активного блока SoC
+            if current_soc is not None:
+                freq_match = eis_freq_pattern.search(line)
+                if freq_match:
+                    freq = float(freq_match.group(1))
+                    real = float(freq_match.group(2))
+                    imag = float(freq_match.group(3))
+                    if abs(real) < 1e6 and abs(imag) < 1e6:
+                        eis_datasets[current_soc]["freq"].append(freq)
+                        eis_datasets[current_soc]["real"].append(real)
+                        eis_datasets[current_soc]["imag"].append(imag)
 
-                    if abs(real) <= 1e6 and abs(imag) <= 1e6:
-                        eis_datasets[current_eis_soc]["freq"].append(freq)
-                        eis_datasets[current_eis_soc]["real"].append(real)
-                        eis_datasets[current_eis_soc]["imag"].append(imag)
+    # Постобработка телеметрии: расчет энергии (Вт*ч) и SoC (%)
+    t_arr = np.array(t_list)
+    v_arr = np.array(v_list)
+    i_arr = np.array(i_list)
 
-    # Конвертируем и сортируем данные EIS по возрастанию частоты
-    cleaned_eis = {}
-    for soc, data in eis_datasets.items():
-        if len(data["freq"]) > 0:
-            f_arr = np.array(data["freq"])
-            r_arr = np.array(data["real"])
-            i_arr = np.array(data["imag"])
-            idx = np.argsort(f_arr)
-            cleaned_eis[soc] = {
-                "freq": f_arr[idx],
-                "real": r_arr[idx],
-                "imag": i_arr[idx],
-            }
+    ah_cum = np.zeros_like(t_arr)
+    wh_cum = np.zeros_like(t_arr)
 
-    tel_data = {
-        "time": tel_timestamps,
-        "mode": tel_modes,
-        "volt": np.array(tel_volts),
-        "cur": np.array(tel_curs),
-        "power": np.array(tel_powers),
-    }
-
-    return tel_data, cleaned_eis
-
-
-def reconstruct_soc_curve(tel_data):
-    """Кулонометрически восстанавливает кривую SoC (%) по всему времени эксперимента."""
-    times = tel_data["time"]
-    modes = tel_data["mode"]
-    curs = tel_data["cur"]
-
-    n = len(times)
-    if n == 0:
-        return np.array([]), np.array([])
-
-    t_hours = np.array([(t - times[0]).total_seconds() / 3600.0 for t in times])
-    q_ah = np.zeros(n)
-
-    # Интегрируем заряд (при WM_CHARGE ток отрицательный -> емкость растет, при WM_DISCHARGE положительный -> падает)
-    for i in range(1, n):
-        dt = t_hours[i] - t_hours[i - 1]
-        if 0 < dt < 0.05:  # Игнорируем длительные разрывы телеметрии во время EIS/calib
-            if modes[i] == "WM_CHARGE":
-                q_ah[i] = q_ah[i - 1] + abs(curs[i]) * dt
-            elif modes[i] == "WM_DISCHARGE":
-                q_ah[i] = q_ah[i - 1] - abs(curs[i]) * dt
-            else:
-                q_ah[i] = q_ah[i - 1]
+    for idx in range(1, len(t_arr)):
+        dt = t_arr[idx] - t_arr[idx - 1]
+        if 0 < dt < 0.1:  # защита от разрывов во время долгих пауз EIS
+            # При заряде ток в телеметрии отрицательный -> увеличиваем заряд/энергию
+            # При разряде ток положительный -> уменьшаем заряд/энергию
+            ah_cum[idx] = ah_cum[idx - 1] - i_arr[idx] * dt
+            wh_cum[idx] = wh_cum[idx - 1] - v_arr[idx] * i_arr[idx] * dt
         else:
-            q_ah[i] = q_ah[i - 1]
+            ah_cum[idx] = ah_cum[idx - 1]
+            wh_cum[idx] = wh_cum[idx - 1]
 
-    # Находим минимум (конец начального разряда = 0% SoC) и максимум (конец калибровочного заряда = 100% SoC)
-    q_min = np.min(q_ah)
-    q_max = np.max(q_ah)
-    full_cap = q_max - q_min
+    # Привязываем минимум после предварительного разряда к 0% SoC и 0 Вт*ч
+    min_ah = np.min(ah_cum)
+    ah_shifted = ah_cum - min_ah
+    max_ah = np.max(ah_shifted)
+    soc_arr = (ah_shifted / max_ah * 100.0) if max_ah > 0 else np.zeros_like(ah_shifted)
 
-    if full_cap > 0.01:
-        soc_pct = ((q_ah - q_min) / full_cap) * 100.0
-    else:
-        soc_pct = np.zeros(n)
+    min_wh = np.min(wh_cum)
+    wh_shifted = wh_cum - min_wh
 
-    return t_hours, soc_pct
+    # Постобработка каждого спектра EIS
+    processed_eis = {}
+    for soc, data in sorted(eis_datasets.items(), reverse=True):
+        if len(data["freq"]) == 0:
+            continue
+        f_arr = np.array(data["freq"])
+        re_arr = np.array(data["real"])
+        im_arr = np.array(data["imag"])
+
+        # Сортировка по возрастанию частоты
+        sort_idx = np.argsort(f_arr)
+        f_arr = f_arr[sort_idx]
+        re_arr = re_arr[sort_idx]
+        im_arr = im_arr[sort_idx]
+
+        # Алгоритм горизонтальной симметрии относительно точки R0 (Im(Z) ≈ 0)
+        if APPLY_HORIZONTAL_SYMMETRY:
+            Z = re_arr + 1j * im_arr
+            zero_idx = np.argmin(np.abs(im_arr))
+            R0 = re_arr[zero_idx]
+            Z_sym = R0 - np.conj(Z - R0)
+            re_arr = Z_sym.real
+            im_arr = Z_sym.imag
+
+        processed_eis[soc] = {
+            "freq": f_arr,
+            "real": re_arr,
+            "imag": im_arr,
+            "mag": np.sqrt(re_arr**2 + im_arr**2),
+            "phase": np.degrees(np.arctan2(im_arr, re_arr)),
+        }
+
+    telemetry_data = {
+        "time_h": t_arr,
+        "volt": v_arr,
+        "cur": i_arr,
+        "energy_wh": wh_shifted,
+        "soc": soc_arr,
+    }
+    return telemetry_data, processed_eis
 
 
-def compute_drt(frequencies, imag_parts, reg_param=0.02):
-    """Вычисляет спектр DRT методом регуляризации Тихонова + NNLS без обрезки частот."""
-    omega = 2 * np.pi * frequencies
-    tau_min = 1.0 / max(omega)
-    tau_max = 1.0 / min(omega)
+def calculate_drt(frequencies, imag_parts, reg_param=0.02):
+    """Вычисляет спектр DRT методом регуляризации Тихонова + NNLS."""
+    omega = 2.0 * np.pi * frequencies
+    tau_min = 1.0 / np.max(omega)
+    tau_max = 1.0 / np.min(omega)
     tau_grid = np.logspace(np.log10(tau_min), np.log10(tau_max), 80)
 
     n_freq = len(frequencies)
@@ -190,173 +183,146 @@ def compute_drt(frequencies, imag_parts, reg_param=0.02):
 def main():
     filepath = LOG_FILE if LOG_FILE else find_latest_log()
     if not filepath or not os.path.exists(filepath):
-        print("[ОШИБКА] Файл лога не найден. Укажите имя файла в переменной LOG_FILE.")
+        print("[ОШИБКА] Файл лога не найден! Укажите имя файла в переменной LOG_FILE.")
         sys.exit(1)
 
     print(f"Чтение и анализ файла: {filepath}...")
-    tel_data, eis_datasets = parse_log_file(filepath)
+    telem, eis_dict = parse_profile_log(filepath)
 
-    if not eis_datasets:
+    if not eis_dict:
         print("[ОШИБКА] В лог-файле не найдены данные измерений EIS.")
         sys.exit(1)
 
-    sorted_socs = sorted(eis_datasets.keys(), reverse=True)
-    print(f"Успешно загружены спектры EIS для {len(sorted_socs)} уровней SoC: {sorted_socs}%")
+    print(f"Успешно загружено спектров EIS: {len(eis_dict)} шт. (уровни SoC: {list(eis_dict.keys())}%)")
+    if APPLY_HORIZONTAL_SYMMETRY:
+        print("Применена горизонтальная симметрия импеданса относительно R0 (Im(Z) ≈ 0).")
 
-    # Цветовая палитра для кривых SoC (от 100% к 10%)
-    cmap = plt.get_cmap("jet_r")
-    colors = {soc: cmap(i / max(1, len(sorted_socs) - 1)) for i, soc in enumerate(sorted_socs)}
+    soc_keys = sorted(eis_dict.keys(), reverse=True)
+    colors = plt.cm.viridis(np.linspace(0, 0.95, len(soc_keys)))
 
-    # =====================================================================
-    # ОКНО 1: Телеметрия эксперимента (U, I, P, SoC от времени)
-    # =====================================================================
-    if len(tel_data["time"]) > 0:
-        t_hours, soc_curve = reconstruct_soc_curve(tel_data)
-        fig1, (ax_u, ax_i, ax_p, ax_soc) = plt.subplots(4, 1, figsize=(12, 10), sharex=True)
-        fig1.canvas.manager.set_window_title("1. Телеметрия: U, I, P, SoC")
+    # =========================================================================
+    # ОКНО 1: Телеметрия профилирования (Напряжение, Ток, Энергия, SoC)
+    # =========================================================================
+    if len(telem["time_h"]) > 0:
+        fig1, (ax1, ax2, ax3, ax4) = plt.subplots(4, 1, figsize=(11, 10), sharex=True)
+        fig1.canvas.manager.set_window_title("1. Телеметрия профилирования батареи")
 
-        ax_u.plot(t_hours, tel_data["volt"], color="tab:blue", lw=1.2)
-        ax_u.set_ylabel("Напряжение\nU (В)", fontsize=10, fontweight="bold")
-        ax_u.grid(True, linestyle=":", alpha=0.7)
-        ax_u.set_title(f"Телеметрия профилирования батареи ({os.path.basename(filepath)})", fontsize=12)
+        ax1.plot(telem["time_h"], telem["volt"], color="tab:blue", lw=1.5)
+        ax1.set_ylabel("Напряжение (В)", fontsize=10, fontweight="bold")
+        ax1.set_title(f"Телеметрия эксперимента ({os.path.basename(filepath)})", fontsize=12)
+        ax1.grid(True, linestyle=":", alpha=0.7)
 
-        ax_i.plot(t_hours, tel_data["cur"], color="tab:red", lw=1.2)
-        ax_i.axhline(0, color="black", lw=0.7, linestyle="--")
-        ax_i.set_ylabel("Ток\nI (А)", fontsize=10, fontweight="bold")
-        ax_i.grid(True, linestyle=":", alpha=0.7)
+        ax2.plot(telem["time_h"], telem["cur"], color="tab:red", lw=1.5)
+        ax2.axhline(0, color="black", lw=0.8, ls="--")
+        ax2.set_ylabel("Ток (А)", fontsize=10, fontweight="bold")
+        ax2.grid(True, linestyle=":", alpha=0.7)
 
-        ax_p.plot(t_hours, tel_data["power"], color="tab:green", lw=1.2)
-        ax_p.axhline(0, color="black", lw=0.7, linestyle="--")
-        ax_p.set_ylabel("Мощность\nP (Вт)", fontsize=10, fontweight="bold")
-        ax_p.grid(True, linestyle=":", alpha=0.7)
+        ax3.plot(telem["time_h"], telem["energy_wh"], color="tab:green", lw=1.5)
+        ax3.fill_between(telem["time_h"], 0, telem["energy_wh"], color="tab:green", alpha=0.15)
+        ax3.set_ylabel("Энергия (Вт·ч)", fontsize=10, fontweight="bold")
+        ax3.grid(True, linestyle=":", alpha=0.7)
 
-        ax_soc.plot(t_hours, soc_curve, color="tab:purple", lw=1.5)
-        ax_soc.set_ylabel("Расчетный\nSoC (%)", fontsize=10, fontweight="bold")
-        ax_soc.set_xlabel("Время от начала эксперимента (часы)", fontsize=11)
-        ax_soc.set_ylim(-5, 105)
-        ax_soc.grid(True, linestyle=":", alpha=0.7)
+        ax4.plot(telem["time_h"], telem["soc"], color="tab:purple", lw=1.8)
+        ax4.set_ylabel("SoC (%)", fontsize=10, fontweight="bold")
+        ax4.set_xlabel("Время с начала эксперимента (часы)", fontsize=11)
+        ax4.set_ylim(-5, 105)
+        ax4.grid(True, linestyle=":", alpha=0.7)
 
         fig1.tight_layout()
 
-    # =====================================================================
-    # ОКНО 2: Семейство годографов Найквиста
-    # =====================================================================
-    fig2, ax_nyq = plt.subplots(figsize=(10, 8))
-    fig2.canvas.manager.set_window_title("2. Семейство годографов Найквиста")
+    # =========================================================================
+    # ОКНО 2: Семейство годографов Найквиста для всех SoC
+    # =========================================================================
+    fig2, ax_nq = plt.subplots(figsize=(10, 8))
+    fig2.canvas.manager.set_window_title("2. Семейство годографов Найквиста (SoC 100% - 10%)")
 
-    for soc in sorted_socs:
-        d = eis_datasets[soc]
-        ax_nyq.plot(
+    for idx, soc in enumerate(soc_keys):
+        d = eis_dict[soc]
+        ax_nq.plot(
             d["real"],
             d["imag"],
             marker="o",
             markersize=3.5,
             lw=1.5,
-            color=colors[soc],
-            label=f"SoC {soc}%"
+            color=colors[idx],
+            label=f"SoC {soc}%",
         )
 
-    # Подписываем опорные частоты для кривой 100% SoC
-    ref_d = eis_datasets[sorted_socs[0]]
-    for idx in [0, 8, 16, 24, 32, 36, len(ref_d["freq"]) - 1]:
-        if idx < len(ref_d["freq"]):
-            f_val = ref_d["freq"][idx]
-            f_lbl = f"{f_val/1000:.1f} кГц" if f_val >= 1000 else f"{f_val:.1f} Гц"
-            ax_nyq.annotate(
-                f_lbl,
-                xy=(ref_d["real"][idx], ref_d["imag"][idx]),
-                xytext=(5, 5),
-                textcoords="offset points",
-                fontsize=7.5,
-                bbox=dict(boxstyle="round,pad=0.15", fc="white", alpha=0.7, ec="gray", lw=0.5)
-            )
-
-    ax_nyq.invert_yaxis()
-    ax_nyq.axhline(0, color="black", lw=0.8, linestyle="--")
-    ax_nyq.axvline(0, color="black", lw=0.8, linestyle="--")
-    ax_nyq.set_xlabel("Re(Z), мОм", fontsize=12)
-    ax_nyq.set_ylabel("-Im(Z), мОм (Емкостная составляющая сверху)", fontsize=12)
-    ax_nyq.set_title("Семейство диаграмм Найквиста при разных уровнях SoC", fontsize=13)
-    ax_nyq.grid(True, linestyle=":", alpha=0.7)
-    ax_nyq.axis("equal")
-    ax_nyq.legend(title="Уровень заряда", loc="best", ncol=2, fontsize=9)
+    ax_nq.invert_yaxis()
+    ax_nq.axhline(0, color="black", lw=0.8, ls="--")
+    ax_nq.grid(True, linestyle=":", alpha=0.7)
+    ax_nq.set_xlabel("Re(Z), мОм", fontsize=12)
+    ax_nq.set_ylabel("-Im(Z), мОм (Емкостная составляющая сверху)", fontsize=12)
+    sym_label = " [Симметрия по R0]" if APPLY_HORIZONTAL_SYMMETRY else ""
+    ax_nq.set_title(f"Семейство годографов Найквиста по уровням SoC{sym_label}", fontsize=13)
+    ax_nq.legend(loc="best", ncol=2, fontsize=9)
+    ax_nq.axis("equal")
     fig2.tight_layout()
 
-    # =====================================================================
-    # ОКНО 3: Семейство диаграмм Боде (|Z|, Re, Im, Фаза)
-    # =====================================================================
-    fig3, (ax_mag, ax_re, ax_im, ax_ph) = plt.subplots(4, 1, figsize=(11, 12), sharex=True)
-    fig3.canvas.manager.set_window_title("3. Семейство диаграмм Боде")
+    # =========================================================================
+    # ОКНО 3: Семейство диаграмм Боде для всех SoC
+    # =========================================================================
+    fig3, (bx1, bx2, bx3, bx4) = plt.subplots(4, 1, figsize=(11, 11), sharex=True)
+    fig3.canvas.manager.set_window_title("3. Семейство диаграмм Боде (SoC 100% - 10%)")
 
-    for soc in sorted_socs:
-        d = eis_datasets[soc]
-        f = d["freq"]
-        mag = np.sqrt(d["real"] ** 2 + d["imag"] ** 2)
-        ph = np.degrees(np.arctan2(d["imag"], d["real"]))
-        c = colors[soc]
+    for idx, soc in enumerate(soc_keys):
+        d = eis_dict[soc]
+        c = colors[idx]
+        lbl = f"SoC {soc}%"
+        bx1.plot(d["freq"], d["mag"], color=c, lw=1.3, label=lbl)
+        bx2.plot(d["freq"], d["real"], color=c, lw=1.3)
+        bx3.plot(d["freq"], d["imag"], color=c, lw=1.3)
+        bx4.plot(d["freq"], d["phase"], color=c, lw=1.3)
 
-        ax_mag.plot(f, mag, lw=1.3, color=c, label=f"{soc}%")
-        ax_re.plot(f, d["real"], lw=1.3, color=c)
-        ax_im.plot(f, d["imag"], lw=1.3, color=c)
-        ax_ph.plot(f, ph, lw=1.3, color=c)
+    bx1.set_ylabel("|Z|, мОм", fontsize=10, fontweight="bold")
+    bx1.set_title("Семейство диаграмм Боде по уровням SoC", fontsize=13)
+    bx1.legend(loc="upper right", ncol=5, fontsize=8)
+    bx1.grid(True, which="both", ls=":", alpha=0.7)
 
-    ax_mag.set_ylabel("Модуль |Z|, мОм", fontsize=10)
-    ax_mag.set_title("Семейство расширенных диаграмм Боде по уровням SoC", fontsize=13)
-    ax_mag.grid(True, which="both", linestyle=":", alpha=0.7)
-    ax_mag.legend(title="SoC", loc="upper right", ncol=5, fontsize=8)
+    bx2.set_ylabel("Re(Z), мОм", fontsize=10, fontweight="bold")
+    bx2.grid(True, which="both", ls=":", alpha=0.7)
 
-    ax_re.set_ylabel("Re(Z), мОм", fontsize=10)
-    ax_re.grid(True, which="both", linestyle=":", alpha=0.7)
+    bx3.set_ylabel("Im(Z), мОм", fontsize=10, fontweight="bold")
+    bx3.axhline(0, color="black", lw=0.8, ls="--")
+    bx3.grid(True, which="both", ls=":", alpha=0.7)
 
-    ax_im.axhline(0, color="black", lw=0.7, linestyle="--")
-    ax_im.set_ylabel("Im(Z), мОм", fontsize=10)
-    ax_im.grid(True, which="both", linestyle=":", alpha=0.7)
-
-    ax_ph.axhline(0, color="black", lw=0.7, linestyle="--")
-    ax_ph.set_ylabel("Фаза (градусы)", fontsize=10)
-    ax_ph.set_xlabel("Частота (Гц)", fontsize=11)
-    ax_ph.set_xscale("log")
-    ax_ph.grid(True, which="both", linestyle=":", alpha=0.7)
-
+    bx4.set_ylabel("Фаза (град.)", fontsize=10, fontweight="bold")
+    bx4.set_xlabel("Частота (Гц)", fontsize=11)
+    bx4.set_xscale("log")
+    bx4.grid(True, which="both", ls=":", alpha=0.7)
     fig3.tight_layout()
 
-    # =====================================================================
+    # =========================================================================
     # ОКНО 4: Семейство спектров DRT (Временная и Частотная области)
-    # =====================================================================
-    fig4, (ax_drt_tau, ax_drt_freq) = plt.subplots(2, 1, figsize=(11, 9))
+    # =========================================================================
+    fig4, (dx1, dx2) = plt.subplots(2, 1, figsize=(11, 9))
     fig4.canvas.manager.set_window_title("4. Семейство спектров DRT (Время и Частота)")
 
-    for soc in sorted_socs:
-        d = eis_datasets[soc]
-        tau_grid, drt_vals = compute_drt(d["freq"], d["imag"], reg_param=DRT_REG_PARAM)
+    for idx, soc in enumerate(soc_keys):
+        d = eis_dict[soc]
+        tau_grid, drt_vals = calculate_drt(d["freq"], d["imag"], reg_param=DRT_REG_PARAM)
         freq_grid = 1.0 / (2.0 * np.pi * tau_grid)
-        c = colors[soc]
+        c = colors[idx]
+        lbl = f"SoC {soc}%"
 
-        # 1. Временная область (tau в секундах)
-        ax_drt_tau.plot(tau_grid, drt_vals, lw=1.8, color=c, label=f"SoC {soc}%")
-        ax_drt_tau.fill_between(tau_grid, 0, drt_vals, color=c, alpha=0.05)
+        dx1.plot(tau_grid, drt_vals, color=c, lw=1.6, label=lbl)
+        dx2.plot(freq_grid, drt_vals, color=c, lw=1.6, label=lbl)
 
-        # 2. Частотная область (f = 1 / (2 * pi * tau) в Гц)
-        ax_drt_freq.plot(freq_grid, drt_vals, lw=1.8, color=c, label=f"SoC {soc}%")
-        ax_drt_freq.fill_between(freq_grid, 0, drt_vals, color=c, alpha=0.05)
+    dx1.set_xscale("log")
+    dx1.set_xlabel("Время релаксации τ (секунды)", fontsize=11)
+    dx1.set_ylabel("Интенсивность DRT, мОм", fontsize=10, fontweight="bold")
+    dx1.set_title("Спектры DRT во временной области (Метод Тихонова)", fontsize=12)
+    dx1.legend(loc="best", ncol=2, fontsize=9)
+    dx1.grid(True, which="both", ls=":", alpha=0.7)
 
-    ax_drt_tau.set_xscale("log")
-    ax_drt_tau.set_xlabel("Время релаксации \u03c4 (секунды)", fontsize=11)
-    ax_drt_tau.set_ylabel("Интенсивность DRT, мОм", fontsize=11)
-    ax_drt_tau.set_title("Распределение времен релаксации (DRT) — Временная область", fontsize=12)
-    ax_drt_tau.grid(True, which="both", linestyle=":", alpha=0.7)
-    ax_drt_tau.legend(title="Уровень заряда", loc="best", ncol=2, fontsize=9)
-
-    ax_drt_freq.set_xscale("log")
-    ax_drt_freq.set_xlabel("Характеристическая частота f = 1 / (2\u03c0\u03c4) (Гц)", fontsize=11)
-    ax_drt_freq.set_ylabel("Интенсивность DRT, мОм", fontsize=11)
-    ax_drt_freq.set_title("Распределение времен релаксации (DRT) — Частотная область", fontsize=12)
-    ax_drt_freq.grid(True, which="both", linestyle=":", alpha=0.7)
-    ax_drt_freq.legend(title="Уровень заряда", loc="best", ncol=2, fontsize=9)
+    dx2.set_xscale("log")
+    dx2.set_xlabel("Характеристическая частота f = 1 / (2πτ) (Гц)", fontsize=11)
+    dx2.set_ylabel("Интенсивность DRT, мОм", fontsize=10, fontweight="bold")
+    dx2.set_title("Спектры DRT в частотной области", fontsize=12)
+    dx2.legend(loc="best", ncol=2, fontsize=9)
+    dx2.grid(True, which="both", ls=":", alpha=0.7)
 
     fig4.tight_layout()
-
-    print("Построение графиков завершено. Закройте окна графиков для выхода.")
     plt.show()
 
 
