@@ -535,64 +535,76 @@ static AD5940Err AppBATDataProcess(int32_t * const pData, uint32_t *pDataCount)
 {
   uint32_t DataCount = *pDataCount;
   uint32_t DftResCount = DataCount/2;
+  static uint32_t bat_point_idx = 0; // Четкий индекс текущей точки (0..49)
 
   fImpCar_Type * const pOut = (fImpCar_Type*)pData;
   iImpCar_Type * pSrcData = (iImpCar_Type*)pData;
 
   *pDataCount = 0;
-  DataCount = (DataCount/2)*2;  /* We expect both Real and imaginary result.  */
+  DataCount = (DataCount/2)*2;
 
-  /* Convert DFT result to int32_t type */
   for(uint32_t i=0; i<DataCount; i++)
   {
     pData[i] &= 0x3ffff;
-    if(pData[i]&(1<<17)) /* Bit17 is sign bit */
+    if(pData[i]&(1<<17))
     {
-      pData[i] |= 0xfffc0000; /* Data is 18bit in two's complement, bit17 is the sign bit */
+      pData[i] |= 0xfffc0000;
     }
   }
   if(AppBATCfg.state == STATE_RCAL)
   {
-    /* Calculate the average voltage. */
+    bat_point_idx = 0; // Сбрасываем индекс при калибровке
     AppBATCfg.RcalVolt.Image = 0;
     AppBATCfg.RcalVolt.Real = 0;
-    for(uint32_t i=0;i<DftResCount;i++)
+    for(uint32_t i=0; i<DftResCount; i++)
     {
       AppBATCfg.RcalVolt.Real += pSrcData[i].Real;
       AppBATCfg.RcalVolt.Image += pSrcData[i].Image;
     }
     AppBATCfg.RcalVolt.Real /= DftResCount;
     AppBATCfg.RcalVolt.Image /= DftResCount;
-    *pDataCount = 0;  /* Report no result to upper application */
+    *pDataCount = 0;
   }
   else if(AppBATCfg.state == STATE_BATTERY)
   {
+    /* Берем калибровку СТРОГО для текущей точки bat_point_idx */
+    if(AppBATCfg.SweepCfg.SweepEn == bTRUE)
+    {
+      AppBATCfg.RcalVolt.Real = AppBATCfg.RcalVoltTable[bat_point_idx][0];
+      AppBATCfg.RcalVolt.Image = AppBATCfg.RcalVoltTable[bat_point_idx][1];
+    }
+
     for(uint32_t i=0; i<DftResCount; i++)
     {
       fImpCar_Type BatImp, BatVolt;
       BatVolt.Real = pSrcData->Real;
       BatVolt.Image = pSrcData->Image;
-      pSrcData ++;
-      BatImp = AD5940_ComplexDivFloat(&BatVolt, &AppBATCfg.RcalVolt); //ratio measurement, Zbat = Vbat/Vrcal * Rcal;
+      pSrcData++;
+      BatImp = AD5940_ComplexDivFloat(&BatVolt, &AppBATCfg.RcalVolt);
       BatImp.Image *= AppBATCfg.RcalVal;
       BatImp.Real *= AppBATCfg.RcalVal;
       pOut[i] = BatImp;
-    //  printf("i: %d , %.2f , %.2f , %.2f , %.2f , %.2f , %.2f , %.2f\n",AppBATCfg.SweepCfg.SweepIndex, AppBATCfg.SweepCurrFreq, BatImp.Real, BatImp.Image, AppBATCfg.RcalVolt.Real, AppBATCfg.RcalVolt.Image, AppBATCfg.RcalVoltTable[AppBATCfg.SweepCfg.SweepIndex][0], AppBATCfg.RcalVoltTable[AppBATCfg.SweepCfg.SweepIndex][1]);
     }
     *pDataCount = DftResCount;
-  }
-  /* Calculate next frequency point */
+
+    /* Увеличиваем индекс для следующей точки (и сбрасываем в 0 по окончании свипа) */
     if(AppBATCfg.SweepCfg.SweepEn == bTRUE)
     {
-      AppBATCfg.FreqofData = AppBATCfg.SweepCurrFreq;
-      AppBATCfg.SweepCurrFreq = AppBATCfg.SweepNextFreq;
-      if(AppBATCfg.state == STATE_BATTERY)
+      bat_point_idx++;
+      if(bat_point_idx >= AppBATCfg.SweepCfg.SweepPoints)
       {
-        AppBATCfg.RcalVolt.Real = AppBATCfg.RcalVoltTable[AppBATCfg.SweepCfg.SweepIndex][0];
-        AppBATCfg.RcalVolt.Image = AppBATCfg.RcalVoltTable[AppBATCfg.SweepCfg.SweepIndex][1];
+        bat_point_idx = 0;
       }
-      AD5940_SweepNext(&AppBATCfg.SweepCfg, &AppBATCfg.SweepNextFreq);    
     }
+  }
+
+  /* Calculate next frequency point */
+  if(AppBATCfg.SweepCfg.SweepEn == bTRUE)
+  {
+    AppBATCfg.FreqofData = AppBATCfg.SweepCurrFreq;
+    AppBATCfg.SweepCurrFreq = AppBATCfg.SweepNextFreq;
+    AD5940_SweepNext(&AppBATCfg.SweepCfg, &AppBATCfg.SweepNextFreq);    
+  }
   return AD5940ERR_OK;
 }
 
@@ -684,20 +696,25 @@ AD5940Err AppBATMeasureRCAL(void)
   if(AppBATCfg.SweepCfg.SweepEn)
   {
     uint32_t i;
-    for(i=0;i<AppBATCfg.SweepCfg.SweepPoints;i++)
+    /* Пауза 500 мс перед первой точкой (0.1 Гц) для стабилизации конденсаторов */
+    AD5940_Delay10us(50000); 
+
+    for(i=0; i<AppBATCfg.SweepCfg.SweepPoints; i++)
     {
       AD5940_SEQMmrTrig(SEQID_0);
       while(AD5940_INTCTestFlag(AFEINTC_1, AFEINTSRC_DATAFIFOTHRESH) == bFALSE);
-      printf("i: %d   Freq: %.2f ",AppBATCfg.SweepCfg.SweepIndex, AppBATCfg.SweepCurrFreq);
+      printf("i: %d   Freq: %.2f ", i, AppBATCfg.SweepCurrFreq);
       AppBATISR(buff, &temp);
       AppBATCfg.RcalVoltTable[i][0] = AppBATCfg.RcalVolt.Real;
       AppBATCfg.RcalVoltTable[i][1] = AppBATCfg.RcalVolt.Image;
-      printf(" RcalVolt:(%f,%f)\n",  AppBATCfg.RcalVoltTable[i][0], AppBATCfg.RcalVoltTable[i][1]);
+      printf(" RcalVolt:(%f,%f)\n", AppBATCfg.RcalVoltTable[i][0], AppBATCfg.RcalVoltTable[i][1]);
       AD5940_Delay10us(10000);
     }
+    /* Восстанавливаем 0-ю точку (0.1 Гц) перед стартом измерения батареи */
     AppBATCfg.RcalVolt.Real = AppBATCfg.RcalVoltTable[0][0];
     AppBATCfg.RcalVolt.Image = AppBATCfg.RcalVoltTable[0][1];
-  }else
+  }
+  else
   {
     AD5940_SEQMmrTrig(SEQID_0);
     while(AD5940_INTCTestFlag(AFEINTC_1, AFEINTSRC_DATAFIFOTHRESH) == bFALSE);
