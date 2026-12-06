@@ -38,6 +38,22 @@ real_parts = np.array(real_parts)
 imag_parts = np.array(imag_parts)
 frequencies = np.array(frequencies)
 
+## -------- Симметрирование графика --------
+# Формируем комплексный массив импеданса
+Z = real_parts + 1j * imag_parts
+
+# 1. Находим ось симметрии R0 (точку пересечения с осью X, где Im(Z) ближе всего к 0)
+zero_idx = np.argmin(np.abs(imag_parts))
+R0 = real_parts[zero_idx]
+
+# 2. Выполняем горизонтальную симметрию относительно вертикальной прямой Re(Z) = R0
+Z_sym = R0 - np.conj(Z - R0)
+
+# Извлекаем новые координаты для построения графиков Найквиста, Боде и DRT
+real_parts = Z_sym.real
+imag_parts = Z_sym.imag
+## -------- Симметрирование графика --------
+
 # Сортировка данных по возрастанию частоты (критически важно для корректного DRT)
 sort_idx = np.argsort(frequencies)
 frequencies = frequencies[sort_idx]
