@@ -66,30 +66,30 @@ const PROGMEM uint16_t DriveCycle[DriveCycleLength] = {41,41,41,41,41,41,41,41,4
 
 // НОЖКИ МК
 // разрешение
-#define on0 2
-#define on1 4
-#define on2 7
+#define on0 2 // D1
+#define on1 4 // D1
+#define on2 7 // D1
 // направление
-#define dis0 8
-#define dis1 9
-#define dis2 10
+#define dis0 8 // D2
+#define dis1 9 // D2
+#define dis2 10 // D2
 // величина ШИМ
-#define pwm0 6
-#define pwm1 5
-#define pwm2 3
+#define pwm0 6 // Iin
+#define pwm1 5 // Iin
+#define pwm2 3 // Iin
 // измеренное U
-#define U0 A3
-#define U1 A4
-#define U2 A5
+#define U0 A3 // U
+#define U1 A4 // U
+#define U2 A5 // U
 // свободные ноги 11, 12
-#define ModePin 12
+#define ModePin 12 // TODO разобраться что за пин
 
 
 // === ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ===
 
 // ОПИСАНИЕ АККУМУЛЯТОРОВ
-short BattState[Nbatt]; // статус батарейки
-int   dtCounter[Nbatt]; // Счетчик секунд начиная с 0 в каждом из режимов
+short BattState[Nbatt]; // статус батарейки TODO сделать enum-мом
+int   dtCounter[Nbatt]; // Счетчик секунд начиная с 0 в каждом из режимов TODO добавить тип typedef second
 int   SwitchCounter[Nbatt]; // Счетчиик выдержки времении при переключении
 unsigned int ChargeCycles[Nbatt]; // Счетчик циклов полного заряда батареи
 
@@ -100,7 +100,7 @@ int   current[Nbatt];   // мгновенное значение тока (ШИ�
 uint16_t desiredCurrent[Nbatt]; // желаемое значение тока
 
 // СЛУЖЕБНЫЕ ПЕРЕМЕННЫЕ
-unsigned long oldMillis = millis() + 1000; // время
+unsigned long oldMillis = millis() + 1000; // время TODO перенести инициализацию в setup() TODO добавить typedef millisecond
 
 
 
@@ -642,7 +642,8 @@ void setup() {
 }
 
 // БЕСКОНЕЧНЫЙ ЦИКЛ
-void loop() {
+void loop()
+{
   if (millis() > oldMillis) {
     oldMillis = oldMillis + 1000;
     MeasureVoltage();
