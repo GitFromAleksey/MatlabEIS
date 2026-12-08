@@ -68,14 +68,24 @@ const PROGMEM uint16_t DriveCycle[DriveCycleLength] = {41,41,41,41,41,41,41,41,4
 // ПАРАМЕТРЫ ЗАРЯДА-РАЗРЯДА ПРИ КАЛИБРОВКЕ
 
 // Напряжение заряда
-#define CalibrChargedVoltage 666
+#define CalibrChargedVoltage 860 //666
 // Ток заряда
-#define CalibrChargeCurrent 40 // 0,5 C = 0,8 A
+#define CalibrChargeCurrent 500 // 0,5 C = 0,8 A
 // Напряжение разряда
-#define CalibrDischargedVoltage 512
+#define CalibrDischargedVoltage 580 // 512
 // Ток разряда
-#define CalibrDishargeCurrent 200 // 1 C = 1,6 A TODO почему в 11-м режиме заряда применяется тот ток?
+#define CalibrDishargeCurrent 500 // 1 C = 1,6 A TODO почему в 11-м режиме заряда применяется тот ток?
 
+//904=443
+//578-300=1,9266666666666666666666666666667
+//712-343=2,0758017492711370262390670553936
+//770-360=2,1388888888888888888888888888889
+//785-372=2,1102150537634408602150537634409
+//790-374=2,1122994652406417112299465240642
+//800-383=2,0887728459530026109660574412533
+//825-400=2,0625
+//840-410=2,048780487804878048780487804878
+//859-420=2,0452380952380952380952380952381
 
 // НОЖКИ МК
 // разрешение
@@ -230,7 +240,8 @@ void startState11(int BattN)
   dtCounter[BattN] = 0;
   desiredCurrent[BattN] = CalibrDishargeCurrent;
   on[BattN] = true;
-  if (discharge[BattN] == false) SwitchCounter[BattN] = 100;  
+  if (discharge[BattN] == false)
+    SwitchCounter[BattN] = 100;  
   discharge[BattN] = true;
   // Установка состояния
   BattState[BattN] = 11;
@@ -449,7 +460,7 @@ void RealizeStates(void)
         // Изменение режима - не производится
         // Условия перехода в другие состояния
         if (Ubatt[BattNum] < CalibrDischargedVoltage) { // Если батарея заряжена
-          startState4(BattNum); // остановка циклирования
+          startState4(BattNum); // остановка циклирования //TODO а 4-го режима то и нету!!!
         }
         // Итерация - счетчик нигде не используется
         //dtCounter[BattNum]++;
@@ -523,19 +534,28 @@ void MeasureVoltage() {
 // ПОДСТРОЙКА ТОКОВ
 void CalcCurrents() {
   // аккумулятор 0
-  if (SwitchCounter[0] > 0) {
+  if (SwitchCounter[0] > 0)
+  {
     // Выдержка времени на переключение реле по 50 мс
-    if (SwitchCounter[0] == 300) digitalWrite(on0, LOW);
-    if (SwitchCounter[0] == 30) {
+    if (SwitchCounter[0] == 300)
+      digitalWrite(on0, LOW);
+    if (SwitchCounter[0] == 30)
+    {
       digitalWrite(dis0, discharge[0]);
       current[0] = 0;
     }
-    if (SwitchCounter[0] ==  1) digitalWrite(on0, HIGH);
+    if (SwitchCounter[0] == 1)
+      digitalWrite(on0, HIGH);
+
     analogWrite(pwm0, 0);
     SwitchCounter[0]--;
-  } else {
-    if (current[0] < desiredCurrent[0]) current[0]++;
-    if (current[0] > desiredCurrent[0]) current[0]--;
+  }
+  else
+  {
+    if (current[0] < desiredCurrent[0])
+      current[0]++;
+    if (current[0] > desiredCurrent[0])
+      current[0]--;
     analogWrite(pwm0, current[0]);
   }
   
@@ -581,13 +601,13 @@ void SetOutputs() {
   if (SwitchCounter[1] == 0) digitalWrite(on1, on[1]);
   if (SwitchCounter[2] == 0) digitalWrite(on2, on[2]);
   // направление
-  /*digitalWrite(dis0, discharge[0]);
+  digitalWrite(dis0, discharge[0]);
   digitalWrite(dis1, discharge[1]);
-  digitalWrite(dis2, discharge[2]);*/
+  digitalWrite(dis2, discharge[2]);
   // ШИМ
-  /*analogWrite(pwm0, current[0]);
+  analogWrite(pwm0, current[0]);
   analogWrite(pwm1, current[1]);
-  analogWrite(pwm2, current[2]);*/
+  analogWrite(pwm2, current[2]);
 }
 
 // ОБРАТНАЯ СВЯЗЬ
