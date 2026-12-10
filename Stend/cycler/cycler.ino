@@ -1,7 +1,15 @@
 // Управление системой тестирования аккумуляторов
 
 // библиотека для хранения констант в программной памяти
+#include <stdio.h>
+#include <stdint.h>
 #include <avr/pgmspace.h>
+#include "adc.h"
+
+FILE serial_stdout;
+
+typedef uint32_t millis_t;
+typedef uint32_t seconds_t;
 
 typedef enum
 {
@@ -13,13 +21,78 @@ typedef enum
   BATT_STATE_DISCHARGE_MESUR  = 6,  // Состояние 6 = разряд батареи постоянным током (измерительный)
   BATT_STATE_PRE_DISCHARGE    = 11, // Состояние 11 = разряд батареи постоянным током (предварительный)
   BATT_STATE_CHARGE_2         = 12, // Состояние 12 = заряд батареи
-  BATT_STATE_DISCHARGE_FULL   = 13  // Состояние 13 = разряд батареи постоянным током (после полного заряда)
+  BATT_STATE_DISCHARGE_FULL   = 13,  // Состояние 13 = разряд батареи постоянным током (после полного заряда)
+  BATT_STATE_CALIB
+
 } batt_state_t;
+
+typedef enum
+{
+  BAT_LION,
+  BAT_SODIUM,
+  BAT_NMC,
+  BAT_TI,
+  BAT_FE
+} battery_type_t;
+
+typedef struct
+{
+  uint16_t raw;
+  uint16_t filtred;
+} adc_signal_t;
+
+typedef struct
+{
+
+} pid_regulator_t;
+
+typedef struct
+{
+  batt_state_t   batt_state; // режим работы батареи
+  battery_type_t bat_type;
+  uint8_t        bat_num;
+
+// текущие параметры
+  float voltage;
+  float current;
+
+  millis_t routine_millis;
+  seconds_t relax_mesure; // ChargeMeasureLength // Длительность выдержки перед измерением напряжения, с
+
+  float max_lim_voltage; // 4.3f
+  float min_lim_voltage; // 3.0f
+
+// параметры циклирования батареи
+  float cycle_charge_current;
+  float cycle_discharge_current;
+  float cycle_max_voltage;
+  float cycle_min_voltage;
+  uint8_t cycles_before_mesure; // MeasureCapacityCycles
+
+// параметры калибровки батареи
+  float calib_charged_voltage; // 4.2f
+  float calib_charge_current; // 5000 // Ток заряда 0,5 C = 0,8 A
+  float calib_discharged_voltage; // 3.2f // 512 // Напряжение разряда
+  float calib_disharge_current; // 500 // 1 C = 1,6 A // Ток разряда
+
+  pid_regulator_t PID_Controller;
+
+  void (*batt_connect)(bool conn_disc); // подключение/отключение батареи к схеме
+  void (*batt_chrg_disch)(bool chrg_disch); // включение заряда/разряда
+  void (*set_pwm)(uint16_t pwm);
+
+} battery_t;
+#define ROUTINE_MILLIS    (millis_t)100u
+
+battery_t Battery;
+
+void BatteryInit(battery_t *bat);
+void BatteryRoutine(battery_t *bat);
 
 // === КОНСТАНТЫ ===
 // Количество батареек
 #define Nbatt 3
-#define for_all_batteries for(int BattNum=0; BattNum<Nbatt; BattNum++)
+#define for_all_batteries for (int BattNum = 0; BattNum < Nbatt; BattNum++)
 
 // Начальная выдержка времени
 #define StartPause 5
@@ -38,14 +111,14 @@ typedef enum
 #define MeasureCapacityCycles 50
 
 // Напряжение, до которого ведется заряд, в у.е.
-#define ChargedVoltage 666 // 3,2 В = 655, 3,25 В = 666
-#define DynamicChargedVoltage 736 // 3,4 В = 700; 3,45 В = 706 // надо добавить Ir = 1,5 A * 0,10..0,20 Ом = 0,15 .. 0,30 В
+#define ChargedVoltage 4.2f         // 3,2 В = 655, 3,25 В = 666
+#define DynamicChargedVoltage 736  // 3,4 В = 700; 3,45 В = 706 // надо добавить Ir = 1,5 A * 0,10..0,20 Ом = 0,15 .. 0,30 В
 
 // Напряжение, до которого ведется разряд, в у.е.
-#define DischargedVoltage 512 // 2,9 В = 594;  2,5 В = 512
-#define DynamicDischargedVoltage 307 // 1,5 В = 450; 2,0 В = 409 // надо вычесть Ir = 5,0 A * 0,10..0,20 Ом = 0,5..1,0 В
+#define DischargedVoltage 4.2f //512         // 2,9 В = 594;  2,5 В = 512
+#define DynamicDischargedVoltage 307  // 1,5 В = 450; 2,0 В = 409 // надо вычесть Ir = 5,0 A * 0,10..0,20 Ом = 0,5..1,0 В
 
-// Метод заряда аккумулятора: true = постоянным током с измерительными паузами, 
+// Метод заряда аккумулятора: true = постоянным током с измерительными паузами,
 // false = стабилизация напряжения на уровне DynamicChargedVoltage
 #define ChargeConstCurrent false
 
@@ -68,76 +141,87 @@ const PROGMEM uint16_t DriveCycle[DriveCycleLength] = {41,41,41,41,41,41,41,41,4
 // ПАРАМЕТРЫ ЗАРЯДА-РАЗРЯДА ПРИ КАЛИБРОВКЕ
 
 // Напряжение заряда
-#define CalibrChargedVoltage 860 //666
+#define CalibrChargedVoltage 4.2f //666
 // Ток заряда
-#define CalibrChargeCurrent 500 // 0,5 C = 0,8 A
+#define CalibrChargeCurrent 5000 // 0,5 C = 0,8 A
 // Напряжение разряда
-#define CalibrDischargedVoltage 580 // 512
+#define CalibrDischargedVoltage 3.2f // 512
 // Ток разряда
 #define CalibrDishargeCurrent 500 // 1 C = 1,6 A TODO почему в 11-м режиме заряда применяется тот ток?
 
-//904=443
-//578-300=1,9266666666666666666666666666667
-//712-343=2,0758017492711370262390670553936
-//770-360=2,1388888888888888888888888888889
-//785-372=2,1102150537634408602150537634409
-//790-374=2,1122994652406417112299465240642
-//800-383=2,0887728459530026109660574412533
-//825-400=2,0625
-//840-410=2,048780487804878048780487804878
-//859-420=2,0452380952380952380952380952381
-
 // НОЖКИ МК
 // разрешение
-#define on0 2 // D1
-#define on1 4 // D1
-#define on2 7 // D1
+#define on0 2  // D1
+#define on1 4  // D1
+#define on2 7  // D1
 // направление
-#define dis0 8 // D2
-#define dis1 9 // D2
-#define dis2 10 // D2
+#define dis0 8   // D2
+#define dis1 9   // D2
+#define dis2 10  // D2
 // величина ШИМ
-#define pwm0 6 // Iin
-#define pwm1 5 // Iin
-#define pwm2 3 // Iin
+#define pwm0 6  // Iin
+#define pwm1 5  // Iin
+#define pwm2 3  // Iin
 // измеренное U
-#define U0 A3 // U
-#define U1 A4 // U
-#define U2 A5 // U
+#define U0 A3  // U
+#define U1 A4  // U
+#define U2 A5  // U
 // свободные ноги 11, 12
-#define ModePin 12 // TODO разобраться что за пин
+#define ModePin 12  // TODO разобраться что за пин
 
 
 // === ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ===
 
 // ОПИСАНИЕ АККУМУЛЯТОРОВ
-batt_state_t BattState[Nbatt] = {0}; // статус батарейки
-int   dtCounter[Nbatt]; // Счетчик секунд начиная с 0 в каждом из режимов TODO добавить тип typedef second
-int   SwitchCounter[Nbatt]; // Счетчиик выдержки времении при переключении
-unsigned int ChargeCycles[Nbatt]; // Счетчик циклов полного заряда батареи
+batt_state_t BattState[Nbatt] = { 0 };  // статус батарейки
+int dtCounter[Nbatt];                   // Счетчик секунд начиная с 0 в каждом из режимов TODO добавить тип typedef second
+int SwitchCounter[Nbatt];               // Счетчиик выдержки времении при переключении
+unsigned int ChargeCycles[Nbatt];       // Счетчик циклов полного заряда батареи
 
-bool  on[Nbatt];        // Разрешение на работу батарейки
-bool  discharge[Nbatt]; // Режим разряда, 0 - заряда
-int   Ubatt[Nbatt];     // уровни напряжения на батарейках
-int   current[Nbatt];   // мгновенное значение тока (ШИМ 0-255)
-uint16_t desiredCurrent[Nbatt]; // желаемое значение тока
+bool on[Nbatt];                  // Разрешение на работу батарейки
+bool discharge[Nbatt];           // Режим разряда, 0 - заряда
+int Ubatt[Nbatt];                // уровни напряжения на батарейках
+float UbattFloat[Nbatt];         // уровни напряжения на батарейках
+int current[Nbatt];              // мгновенное значение тока (ШИМ 0-255)
+uint16_t desiredCurrent[Nbatt];  // желаемое значение тока
 
 // СЛУЖЕБНЫЕ ПЕРЕМЕННЫЕ
-unsigned long oldMillis = millis() + 1000; // время TODO перенести инициализацию в setup() TODO добавить typedef millisecond
+unsigned long oldMillis = millis() + 1000;  // время TODO перенести инициализацию в setup() TODO добавить typedef millisecond
 
-//const char * BATT_STATE_STR[] = 
-//{
-//  "INIT\0",
-//  "CHARGE\0",
-//  "CHARGE_IN_CYCLE\0",
-//  "CHARGE_RELAX\0",
-//  "DISCHARGE_RELAX\0",
-//  "DISCHARGE_MESUR\0",
-//  "PRE_DISCHARGE\0",
-//  "CHARGE_2\0",
-//  "DISCHARGE_FULL\0"
-//};
+#define INIT              "INIT"
+#define CHARGE            "CHARGE"
+#define CHARGE_IN_CYCLE   "CHARGE_IN_CYCLE"
+#define CHARGE_RELAX      "CHARGE_RELAX"
+#define DISCHARGE_RELAX   "DISCHARGE_RELAX"
+#define DISCHARGE_MESUR   "DISCHARGE_MESUR"
+#define PRE_DISCHARGE     "PRE_DISCHARGE"
+#define CHARGE_2          "CHARGE_2"
+#define DISCHARGE_FULL    "DISCHARGE_FULL"
+#define CALIB             "BATT_STATE_CALIB"
 
+const char* BATT_STATE_STR(batt_state_t batt_mode)
+{
+  const char* ch = "ch";
+
+  switch (batt_mode)
+  {
+    case BATT_STATE_INIT:             ch = INIT;            break;
+    case BATT_STATE_CHARGE:           ch = CHARGE;          break;
+    case BATT_STATE_CHARGE_IN_CYCLE:  ch = CHARGE_IN_CYCLE; break;
+    case BATT_STATE_CHARGE_RELAX:     ch = CHARGE_RELAX;    break;
+    case BATT_STATE_DISCHARGE_RELAX:  ch = DISCHARGE_RELAX; break;
+    case BATT_STATE_DISCHARGE_MESUR:  ch = DISCHARGE_MESUR; break;
+    case BATT_STATE_PRE_DISCHARGE:    ch = PRE_DISCHARGE;   break;
+    case BATT_STATE_CHARGE_2:         ch = CHARGE_2;        break;
+    case BATT_STATE_DISCHARGE_FULL:   ch = DISCHARGE_FULL;  break;
+    case BATT_STATE_CALIB:            ch = CALIB;           break;
+    default:
+      ch = "default";
+      break;
+  }
+
+  return ch;
+}
 
 // === ПЕРЕХОДЫ МЕЖДУ СОСТОЯНИЯМИ ===
 
@@ -149,7 +233,7 @@ void startState0(int BattN)
   on[BattN] = false;
   if (discharge[BattN] == false) SwitchCounter[BattN] = 100;
   discharge[BattN] = true;
-  BattState[BattN] = 0;  
+  BattState[BattN] = 0;
 }
 
 //  Переход в состояние 1 = зарядка
@@ -197,7 +281,7 @@ void startState4(int BattN)
   // Отметки выходов на батарею
   dtCounter[BattN] = 0;
   desiredCurrent[BattN] = 0;
-  on[BattN] = false;  
+  on[BattN] = false;
   discharge[BattN] = false;
   // Световая индикация (?)
   // Установка состояния
@@ -241,7 +325,7 @@ void startState11(int BattN)
   desiredCurrent[BattN] = CalibrDishargeCurrent;
   on[BattN] = true;
   if (discharge[BattN] == false)
-    SwitchCounter[BattN] = 100;  
+    SwitchCounter[BattN] = 100;
   discharge[BattN] = true;
   // Установка состояния
   BattState[BattN] = 11;
@@ -254,7 +338,7 @@ void startState12(int BattN)
   dtCounter[BattN] = 0;
   desiredCurrent[BattN] = CalibrChargeCurrent;
   on[BattN] = true;
-  if (discharge[BattN]) SwitchCounter[BattN] = 100;  
+  if (discharge[BattN]) SwitchCounter[BattN] = 100;
   discharge[BattN] = false;
   // Установка состояния
   BattState[BattN] = 12;
@@ -275,15 +359,15 @@ void startState13(int BattN)
 
 // Переход на финиш или в разряд - проверка условия
 void DischargeOrFinish(int BattN) {
-  if (ChargeCycles[BattN] >= MaxChargeCycles) { // ((dtCounter[BattN] < MinChargeLength) ||  ??? как это реализовать и надо ли реализовывать
-                                                // это ограничение по слишком короткой длительности процесса разряда (по потере емкости)
-    startState4(BattN); // выполнены условия окончания эксперимента
+  if (ChargeCycles[BattN] >= MaxChargeCycles) {  // ((dtCounter[BattN] < MinChargeLength) ||  ??? как это реализовать и надо ли реализовывать
+                                                 // это ограничение по слишком короткой длительности процесса разряда (по потере емкости)
+    startState4(BattN);                          // выполнены условия окончания эксперимента
   } else {
-    ChargeCycles[BattN]++; // Отмечаем прохождение цикла зарядки
+    ChargeCycles[BattN]++;  // Отмечаем прохождение цикла зарядки
     if ((ChargeCycles[BattN] % MeasureCapacityCycles == 0) || (ChargeCycles[BattN] < StartTestCycles)) {
-      startState6(BattN); // запуск разряда батареи
+      startState6(BattN);  // запуск разряда батареи
     } else {
-      startState2(BattN); // запуск разряда батареи
+      startState2(BattN);  // запуск разряда батареи
     }
   }
 }
@@ -294,178 +378,189 @@ void DischargeOrFinish(int BattN) {
 void RealizeStates(void)
 {
   for_all_batteries {
-    switch (BattState[BattNum]) 
-    {
+    switch (BattState[BattNum]) {
       // Состояние 0 = инициализация системы
-      case BATT_STATE_INIT: {
-        // переход в состояние 6 или 11 в зависимости от управляющего входа D1 (pin 3)
-        if (dtCounter[BattNum] >= StartPause) {
-          // Выбор начального состояния
-          if (digitalRead(ModePin) == HIGH) { 
-            // Есть напряжение на пине 3
-            startState11(BattNum); // Начинаем цикл калибровки аккумулятора (состояния 11-13, 4)
-          } else {
-            startState5(BattNum); // Начинаем цикл испытания аккумулятора (состояния 1-4)
-          }
-          break;
-        }
-        // Итерация
-        dtCounter[BattNum]++;
-        break;
-      }
-      
-      // Состояние 1 = заряд батареи
-      case BATT_STATE_CHARGE: {
-        // Изменение режима - не производится
-        // Условия перехода в другие состояния
-        
-        if (ChargeConstCurrent) { // заряд постоянным током
-          if (dtCounter[BattNum] >= ChargeLength) { // Если батарея позаряжалась достаточно долго
-            startState5(BattNum); // запуск проверки уровня напряжения
-          }
-          if (Ubatt[BattNum] > DynamicChargedVoltage) { // Защита по превышению напряжения
-            DischargeOrFinish(BattNum);          
+      case BATT_STATE_INIT:
+        {
+          // переход в состояние 6 или 11 в зависимости от управляющего входа D1 (pin 3)
+          if (dtCounter[BattNum] >= StartPause) {
+            // Выбор начального состояния
+            if (digitalRead(ModePin) == HIGH) {
+              // Есть напряжение на пине 3
+              startState11(BattNum);  // Начинаем цикл калибровки аккумулятора (состояния 11-13, 4)
+            } else {
+              startState5(BattNum);  // Начинаем цикл испытания аккумулятора (состояния 1-4)
+            }
+            break;
           }
           // Итерация
           dtCounter[BattNum]++;
-        } 
-        else // заряд уменьшающимся током до заданного динамического напряжения
+          break;
+        }
+
+      // Состояние 1 = заряд батареи
+      case BATT_STATE_CHARGE:
         {
-          if (Ubatt[BattNum] > DynamicChargedVoltage)
-          {
-            desiredCurrent[BattNum]--;
-            if (desiredCurrent[BattNum] < 2) {
+          // Изменение режима - не производится
+          // Условия перехода в другие состояния
+
+          if (ChargeConstCurrent) {                    // заряд постоянным током
+            if (dtCounter[BattNum] >= ChargeLength) {  // Если батарея позаряжалась достаточно долго
+              startState5(BattNum);                    // запуск проверки уровня напряжения
+            }
+            if (Ubatt[BattNum] > DynamicChargedVoltage) {  // Защита по превышению напряжения
               DischargeOrFinish(BattNum);
             }
+            // Итерация
+            dtCounter[BattNum]++;
+          } else  // заряд уменьшающимся током до заданного динамического напряжения
+          {
+            if (Ubatt[BattNum] > DynamicChargedVoltage) {
+              desiredCurrent[BattNum]--;
+              if (desiredCurrent[BattNum] < 2) {
+                DischargeOrFinish(BattNum);
+              }
+            }
           }
+
+          break;
         }
-        
-        break;      
-      }
-      
+
       // Состояние 2 = разряд батареи в цикле
-      case BATT_STATE_CHARGE_IN_CYCLE: {
-        // Изменение режима батареи
-        // Чтение уровня из памяти
-        desiredCurrent[BattNum] = pgm_read_word_near(DriveCycle + dtCounter[BattNum]);
-        // Выбор режима
-        if (desiredCurrent[BattNum] >= 10000) { 
-          if (discharge[BattNum]) {
-            discharge[BattNum] = false; // Заряд
-            SwitchCounter[BattNum] = 100;
+      case BATT_STATE_CHARGE_IN_CYCLE:
+        {
+          // Изменение режима батареи
+          // Чтение уровня из памяти
+          desiredCurrent[BattNum] = pgm_read_word_near(DriveCycle + dtCounter[BattNum]);
+          // Выбор режима
+          if (desiredCurrent[BattNum] >= 10000) {
+            if (discharge[BattNum]) {
+              discharge[BattNum] = false;  // Заряд
+              SwitchCounter[BattNum] = 100;
+            }
+            desiredCurrent[BattNum] = desiredCurrent[BattNum] - 10000;
+          } else {
+            if (discharge[BattNum] == false) {
+              discharge[BattNum] = true;  // Разряд
+              SwitchCounter[BattNum] = 100;
+            }
           }
-          desiredCurrent[BattNum] = desiredCurrent[BattNum] - 10000;
-        } else {
-          if (discharge[BattNum] == false) {
-            discharge[BattNum] = true; // Разряд
-            SwitchCounter[BattNum] = 100;
+          // Условия перехода в другие состояния
+          if (dtCounter[BattNum] >= DriveCycleLength) {  // по длине цикла
+            startState3(BattNum);
           }
+          if (Ubatt[BattNum] < DynamicDischargedVoltage) {  // по предельному разряду
+            //Serial.println("Low volt");
+            startState1(BattNum);
+          }
+          // Итерация
+          dtCounter[BattNum]++;
+          break;
         }
-        // Условия перехода в другие состояния
-        if (dtCounter[BattNum] >= DriveCycleLength) { // по длине цикла
-          startState3(BattNum);
-        }
-        if (Ubatt[BattNum] < DynamicDischargedVoltage) { // по предельному разряду
-          //Serial.println("Low volt");          
-          startState1(BattNum); 
-        }
-        // Итерация
-        dtCounter[BattNum]++;
-        break;            
-      }
-      
+
       // Состояние 3 = выдержка перед измерением напряжения на батарее (разряд)
-      case BATT_STATE_CHARGE_RELAX: {
-        // Изменение режима - не производится
-        // Условия перехода в другие состояния
-        if (dtCounter[BattNum] >= ChargeMeasureLength) {
-          if (Ubatt[BattNum] < DischargedVoltage) {
-            startState1(BattNum); // запуск заряда батареи
-          } else {
-            startState2(BattNum); // запуск цикла разряда батареи
+      case BATT_STATE_CHARGE_RELAX:
+        {
+          // Изменение режима - не производится
+          // Условия перехода в другие состояния
+          if (dtCounter[BattNum] >= ChargeMeasureLength) {
+            if (UbattFloat[BattNum] < DischargedVoltage) {
+              startState1(BattNum);  // запуск заряда батареи
+            } else {
+              startState2(BattNum);  // запуск цикла разряда батареи
+            }
           }
+          // Итерация
+          dtCounter[BattNum]++;
+          break;
         }
-        // Итерация
-        dtCounter[BattNum]++;
-        break;                  
-      }
-      
+
       // Состояние 5 = выдержка перед измерением напряжения на батарее (заряд)
-      case BATT_STATE_DISCHARGE_RELAX: {
-        // Изменение режима - не производится
-        // Условия перехода в другие состояния
-        if (dtCounter[BattNum] >= ChargeMeasureLength) {
-          if (Ubatt[BattNum] > ChargedVoltage) { 
-            DischargeOrFinish(BattNum);
-          } else {
-            startState1(BattNum); // запуск заряда батареи
+      case BATT_STATE_DISCHARGE_RELAX:
+        {
+          // Изменение режима - не производится
+          // Условия перехода в другие состояния
+          if (dtCounter[BattNum] >= ChargeMeasureLength) {
+            if (UbattFloat[BattNum] > ChargedVoltage) {
+              DischargeOrFinish(BattNum);
+            } else {
+              startState1(BattNum);  // запуск заряда батареи
+            }
           }
+          // Итерация
+          dtCounter[BattNum]++;
+          break;
         }
-        // Итерация
-        dtCounter[BattNum]++;
-        break;
-      }
 
       // Состояние 6 = разряд батареи постоянным током (измерительный)
-      case BATT_STATE_DISCHARGE_MESUR: {
-        // Изменение режима - не производится
-        // Условия перехода в другие состояния
-        if (Ubatt[BattNum] < CalibrDischargedVoltage) { // Если батарея разяжена
-          startState5(BattNum); // запуск цикла заряда батареи 
-        }
-        // Итерация - счетчик нигде не используется
-        //dtCounter[BattNum]++;
-        break;      
-      }
-
-      
-      // Калибровочные состояния
-      
-      // Состояние 11 = разряд батареи постоянным током (предварительный)
-      case BATT_STATE_PRE_DISCHARGE: {
-        // Изменение режима - не производится
-        // Условия перехода в другие состояния
-        if (Ubatt[BattNum] < CalibrDischargedVoltage) { // Если батарея заряжена
-          startState12(BattNum); // запуск цикла разряда батареи без проверки по длительности заряда и числу циклов
-        }
-        // Итерация - счетчик нигде не используется
-        //dtCounter[BattNum]++;
-        break;      
-      }
-      
-      // Состояние 12 = заряд батареи
-      case BATT_STATE_CHARGE_2: {
-        if (ChargeConstCurrent) { // заряд постоянным током
-          if (Ubatt[BattNum] > CalibrChargedVoltage) { // Защита по превышению напряжения
-            startState13(BattNum); // запуск цикла разряда батареи без проверки по длительности заряда и числу циклов         
+      case BATT_STATE_DISCHARGE_MESUR:
+        {
+          // Изменение режима - не производится
+          // Условия перехода в другие состояния
+          if (UbattFloat[BattNum] < CalibrDischargedVoltage) {  // Если батарея разяжена
+            startState5(BattNum);                          // запуск цикла заряда батареи
           }
           // Итерация - счетчик нигде не используется
           //dtCounter[BattNum]++;
-        } 
-        else // заряд уменьшающимся током до заданного динамического напряжения
+          break;
+        }
+
+
+      // Калибровочные состояния
+
+      // Состояние 11 = разряд батареи постоянным током (предварительный)
+      case BATT_STATE_PRE_DISCHARGE:
         {
-          if (Ubatt[BattNum] > CalibrChargedVoltage)
+          // Изменение режима - не производится
+          // Условия перехода в другие состояния
+          if (UbattFloat[BattNum] < CalibrDischargedVoltage) {  // Если батарея заряжена
+            startState12(BattNum);                         // запуск цикла разряда батареи без проверки по длительности заряда и числу циклов
+          }
+          // Итерация - счетчик нигде не используется
+          //dtCounter[BattNum]++;
+          break;
+        }
+
+      // Состояние 12 = заряд батареи
+      case BATT_STATE_CHARGE_2:
+        {
+          if (ChargeConstCurrent) {                       // заряд постоянным током
+            if (UbattFloat[BattNum] > CalibrChargedVoltage) {  // Защита по превышению напряжения
+              startState13(BattNum);                      // запуск цикла разряда батареи без проверки по длительности заряда и числу циклов
+            }
+            // Итерация - счетчик нигде не используется
+            //dtCounter[BattNum]++;
+          } else  // заряд уменьшающимся током до заданного динамического напряжения
           {
-            desiredCurrent[BattNum]--;
-            if (desiredCurrent[BattNum] < 2) {
-              startState13(BattNum); // запуск цикла разряда батареи без проверки по длительности заряда и числу циклов
+            if (UbattFloat[BattNum] > CalibrChargedVoltage) {
+              desiredCurrent[BattNum]--;
+              if (desiredCurrent[BattNum] < 2) {
+                startState13(BattNum);  // запуск цикла разряда батареи без проверки по длительности заряда и числу циклов
+              }
             }
           }
+          break;
         }
-        break;      
-      }
-      
+
       // Состояние 13 = разряд батареи постоянным током (после полного заряда)
-      case BATT_STATE_DISCHARGE_FULL: {
-        // Изменение режима - не производится
-        // Условия перехода в другие состояния
-        if (Ubatt[BattNum] < CalibrDischargedVoltage) { // Если батарея заряжена
-          startState4(BattNum); // остановка циклирования //TODO а 4-го режима то и нету!!!
+      case BATT_STATE_DISCHARGE_FULL:
+        {
+          // Изменение режима - не производится
+          // Условия перехода в другие состояния
+          if (UbattFloat[BattNum] < CalibrDischargedVoltage) {  // Если батарея заряжена
+            startState4(BattNum);                          // остановка циклирования //TODO а 4-го режима то и нету!!!
+          }
+          // Итерация - счетчик нигде не используется
+          //dtCounter[BattNum]++;
+          break;
         }
-        // Итерация - счетчик нигде не используется
-        //dtCounter[BattNum]++;
-        break;      
-      }
+      case BATT_STATE_CALIB:
+        
+        on[0] = false;
+        on[1] = false;
+        on[2] = false;
+
+        break;
     }
   }
 }
@@ -474,16 +569,19 @@ void RealizeStates(void)
 
 // === ПРОЦЕДУРЫ ВВОДА-ВЫВОДА ===
 // ИНИЦИАЛИЗАЦИЯ ПЕРЕМЕННЫХ
-void InitVars() {
-  for_all_batteries {
-    // set variables 
-    BattState[BattNum] = 0;
+void InitVars()
+{
+  for_all_batteries
+  {
+    // set variables
+    BattState[BattNum] = BATT_STATE_INIT; // BATT_STATE_CALIB;
     on[BattNum] = 0;
     discharge[BattNum] = 1;
     current[BattNum] = 0;
     desiredCurrent[BattNum] = 0;
-    Ubatt[BattNum] = 0; 
-    
+    Ubatt[BattNum] = 0;
+    UbattFloat[BattNum] = 0; AdcToVoltage(Ubatt[BattNum]);
+
     // set state
     startState0[BattNum];
   }
@@ -509,11 +607,19 @@ void InitPorts() {
   pinMode(U2, INPUT);
   pinMode(ModePin, INPUT);
   // Внешний источник опорного напряжения
-  analogReference(EXTERNAL); // обязательно подать 5В на ARef и на Vin !!!!!!!
+  analogReference(EXTERNAL);  // обязательно подать 5В на ARef и на Vin !!!!!!!
 }
 
 // ИЗМЕРЕНИЕ НАПРЯЖЕНИЙ
-void MeasureVoltage() {
+#define MESURE_PERIOD_MS    (millis_t)100
+void MeasureVoltage()
+{
+  static millis_t mes_period = millis();
+
+  if( (millis() - mes_period) < MESURE_PERIOD_MS)
+    return;
+  mes_period = millis();
+
   // инициализация промежуточной переменной
   int UbattInt[Nbatt];
   for_all_batteries {
@@ -527,9 +633,30 @@ void MeasureVoltage() {
   }
   // вывод
   for_all_batteries {
-    Ubatt[BattNum] = (UbattInt[BattNum] >> 3);  
+    Ubatt[BattNum] = (UbattInt[BattNum] >> 3);
+    UbattFloat[BattNum] = AdcToVoltage(Ubatt[BattNum]);
+    // printf("MeasureVoltage:%d\n", (int)(UbattFloat[BattNum]*100));
   }
 }
+// void MeasureVoltage()
+// {
+//   // инициализация промежуточной переменной
+//   int UbattInt[Nbatt];
+//   for_all_batteries {
+//     UbattInt[BattNum] = 0;
+//   }
+//   // многократное измерение
+//   for (int i = 0; i < 8; i++) {
+//     UbattInt[0] += analogRead(U0);
+//     UbattInt[1] += analogRead(U1);
+//     UbattInt[2] += analogRead(U2);
+//   }
+//   // вывод
+//   for_all_batteries {
+//     Ubatt[BattNum] = (UbattInt[BattNum] >> 3);
+//     UbattFloat[BattNum] = AdcToVoltage(Ubatt[BattNum]);
+//   }
+// }
 
 // ПОДСТРОЙКА ТОКОВ
 void CalcCurrents() {
@@ -558,7 +685,7 @@ void CalcCurrents() {
       current[0]--;
     analogWrite(pwm0, current[0]);
   }
-  
+
   // аккумулятор 1
   if (SwitchCounter[1] > 0) {
     // Выдержка времени на переключение реле по 50 мс
@@ -567,7 +694,7 @@ void CalcCurrents() {
       digitalWrite(dis1, discharge[1]);
       current[1] = 0;
     }
-    if (SwitchCounter[1] ==  1) digitalWrite(on1, HIGH);
+    if (SwitchCounter[1] == 1) digitalWrite(on1, HIGH);
     analogWrite(pwm1, 0);
     SwitchCounter[1]--;
   } else {
@@ -575,7 +702,7 @@ void CalcCurrents() {
     if (current[1] > desiredCurrent[1]) current[1]--;
     analogWrite(pwm1, current[1]);
   }
-  
+
   // аккумулятор 2
   if (SwitchCounter[2] > 0) {
     // Выдержка времени на переключение реле по 50 мс
@@ -584,14 +711,14 @@ void CalcCurrents() {
       digitalWrite(dis2, discharge[2]);
       current[2] = 0;
     }
-    if (SwitchCounter[2] ==  1) digitalWrite(on2, HIGH);
+    if (SwitchCounter[2] == 1) digitalWrite(on2, HIGH);
     analogWrite(pwm2, 0);
     SwitchCounter[2]--;
   } else {
     if (current[2] < desiredCurrent[2]) current[2]++;
     if (current[2] > desiredCurrent[2]) current[2]--;
     analogWrite(pwm2, current[2]);
-  }  
+  }
 }
 
 // ВЫВОД СОСТОЯНИЙ
@@ -656,62 +783,191 @@ void SetOutputs() {
   Serial.println(desiredCurrent[0] * 0.03922); // k пересчета 10.0/255 = 0.03922
 }*/
 
-void StartFeedback() { // 3 кб/мин, 150 Мб/месяц
-    Serial.println("Cycles 0;State 0;U 0;I 0;Cycles 1;State 1;U 1;I 1;Cycles 2;State 2;U 2;I 2");
+void StartFeedback() {  // 3 кб/мин, 150 Мб/месяц
+  Serial.println("Cycles 0;State 0;U 0;I 0;Cycles 1;State 1;U 1;I 1;Cycles 2;State 2;U 2;I 2");
 }
 
-void Feedback() // 3 кб/мин, 150 Мб/месяц
+#define FEEDBACK_PERIOD    (millis_t)1000
+void Feedback(battery_t *bat)
 {
-  for_all_batteries
-  {
-    Serial.print("BattNum:"); Serial.print(BattNum); Serial.print(";");
-    Serial.print("ChargeCycles:"); Serial.print(ChargeCycles[BattNum]); Serial.print(";");
-    Serial.print("Ubatt:"); Serial.print(Ubatt[BattNum]); Serial.print(";");
-    Serial.print("desiredCurrent:"); (discharge[BattNum])?(Serial.print("-")):(Serial.print("+")); Serial.print(desiredCurrent[BattNum]); Serial.print(";");
-    Serial.print("BattState:"); Serial.print(BattState[BattNum]);
-    Serial.println();
-//    Serial.print(ChargeCycles[BattNum]);
-//    Serial.print(";");
-//    Serial.print(BattState[BattNum]);
-//    Serial.print(";");
-//    Serial.print(Ubatt[BattNum]);
-//    Serial.print(";");
-//    if (discharge[BattNum]) 
-//      Serial.print("-");
-//    Serial.print(desiredCurrent[BattNum]);
-//    Serial.print(";");
-//    Serial.println();
-  }
-//  Serial.println();
+  static millis_t period = millis();
+
+  if( (millis() - period) < FEEDBACK_PERIOD)
+    return;
+  period = millis();
+
+  int current;
+  char voltage_str[5];
+
+  current = (bat->batt_state == BATT_STATE_PRE_DISCHARGE)?(-bat->current):(bat->current);
+
+  dtostrf(bat->voltage, 2, 3, voltage_str); 
+
+  printf("BattNum:%u;ChargeCycles:%u;Ubatt:%s;desiredCurrent:%d;BattState:%s\n",
+          bat->bat_num, ChargeCycles[bat->bat_num], voltage_str, current, BATT_STATE_STR(bat->batt_state));
+  // printf("bat->voltage:%d\n", (int)(bat->voltage*100));
 }
+
+// void Feedback()  // 3 кб/мин, 150 Мб/месяц
+// {
+//   int current;
+//   char voltage_str[5];
+
+//   for_all_batteries
+//   {
+//     current = (discharge[BattNum])?(-desiredCurrent[BattNum]):(desiredCurrent[BattNum]);
+
+//     dtostrf(AdcToVoltage(Ubatt[BattNum]), 2, 3, voltage_str); 
+
+//     printf("BattNum:%u;ChargeCycles:%u;Ubatt:%s;desiredCurrent:%d;BattState:%s\n",
+//            BattNum, ChargeCycles[BattNum], voltage_str, current, BATT_STATE_STR(BattState[BattNum]));
+//   }
+// }
 
 
 // === ОСНОВНОЙ РАБОЧИЙ ЦИКЛ ===
 // НАЧАЛЬНАЯ НАСТРОЙКА
 void setup() {
+  Serial.begin(9600);  // ОТКЛЮЧИТЬ ЕСЛИ НЕ ИСПОЛЬЗУЕТСЯ
+  // Настраиваем поток вывода и назначаем его стандартным stdout
+  fdev_setup_stream(&serial_stdout, serial_putchar, NULL, _FDEV_SETUP_WRITE);
+  stdout = &serial_stdout;
+
   delay(1000);
   InitVars();
   InitPorts();
-  Serial.begin(9600); // ОТКЛЮЧИТЬ ЕСЛИ НЕ ИСПОЛЬЗУЕТСЯ
   StartFeedback();
+
+  BatteryInit(&Battery);
 }
 
 // БЕСКОНЕЧНЫЙ ЦИКЛ
 void loop()
 {
-  if (millis() > oldMillis) {
-    oldMillis = oldMillis + 1000;
-    MeasureVoltage();
-    RealizeStates();
-    SetOutputs();
-    Feedback(); // ОТКЛЮЧИТЬ ЕСЛИ НЕ ИСПОЛЬЗУЕТСЯ
-  } else {
-    if (oldMillis > 4294000000) { // близки к переполнению
-      if (millis() < 100000) { // произошло переполнение
-        oldMillis = millis() + 1000; // переходим на новый цикл
-      }
-    }
-  }
-  delay(1);
-  CalcCurrents();
+  BatteryRoutine(&Battery);
+  MeasureVoltage();
+  Feedback(&Battery);
+  // if (millis() > oldMillis) {
+  //   oldMillis = oldMillis + 1000;
+  //   MeasureVoltage();
+  //   RealizeStates();
+  //   SetOutputs();
+  //   Feedback();  // ОТКЛЮЧИТЬ ЕСЛИ НЕ ИСПОЛЬЗУЕТСЯ
+  // } else {
+  //   if (oldMillis > 4294000000) {     // близки к переполнению
+  //     if (millis() < 100000) {        // произошло переполнение
+  //       oldMillis = millis() + 1000;  // переходим на новый цикл
+  //     }
+  //   }
+  // }
+  // delay(1);
+  // CalcCurrents();
 }
+// ----------------------------------------------------------------------------
+void BatteryInit(battery_t *bat)
+{
+  bat->batt_state = BATT_STATE_INIT; // режим работы батареи
+  bat->bat_type   = BAT_LION;
+  bat->bat_num    = 0;
+
+  bat->voltage = 0;
+  bat->current = 0;
+
+  bat->routine_millis = millis();
+  bat->relax_mesure; // ChargeMeasureLength // Длительность выдержки перед измерением напряжения, с
+
+  bat->max_lim_voltage = 4.3f;
+  bat->min_lim_voltage = 3.0f;
+
+// параметры циклирования батареи
+  bat->cycle_charge_current     = 100;
+  bat->cycle_discharge_current  = 100;
+  bat->cycle_max_voltage        = 4.2f;
+  bat->cycle_min_voltage        = 3.2f;
+  bat->cycles_before_mesure     = 10; // MeasureCapacityCycles
+
+// параметры калибровки батареи
+  bat->calib_charged_voltage    = 4.2f;
+  bat->calib_charge_current     = 5000; // Ток заряда 0,5 C = 0,8 A
+  bat->calib_discharged_voltage = 3.2f; // 512 // Напряжение разряда
+  bat->calib_disharge_current   = 50; // 1 C = 1,6 A // Ток разряда
+
+  // bat->PID_Controller = nullptr;
+
+  bat->batt_connect    = Batt0Connect;
+  bat->batt_chrg_disch = Batt0ChrgDisch;
+  bat->set_pwm         = Batt0SetPwm;
+}
+// ----------------------------------------------------------------------------
+void BatteryRoutine(battery_t *bat)
+{
+  if(bat == nullptr)
+    return;
+
+  if( (millis() - bat->routine_millis) < ROUTINE_MILLIS)
+    return;
+  bat->routine_millis = millis();
+
+  bat->voltage = UbattFloat[0];
+
+  switch(bat->batt_state)
+  {
+    case BATT_STATE_INIT:
+      bat->batt_connect(false);
+      bat->batt_chrg_disch(false);
+      bat->current = 0;
+      bat->batt_state = BATT_STATE_PRE_DISCHARGE;
+      break;
+    case BATT_STATE_PRE_DISCHARGE:
+      bat->batt_connect(true);
+      bat->batt_chrg_disch(false);
+      bat->set_pwm(bat->calib_disharge_current);
+      if(bat->voltage > bat->calib_discharged_voltage)
+      {
+        bat->batt_state = BATT_STATE_CHARGE;
+      }
+      break;
+    case BATT_STATE_CHARGE:
+      bat->batt_connect(true);
+      bat->batt_chrg_disch(true);
+      if(bat->voltage > bat->calib_charged_voltage)
+      {
+        bat->batt_state = BATT_STATE_PRE_DISCHARGE;
+      }
+      break;
+    default:
+      break;
+  }
+
+}
+// ----------------------------------------------------------------------------
+// Функция-обертка для отправки одного символа в Serial
+int serial_putchar(char c, FILE* f) {
+  if (c == '\n') {
+    Serial.write('\r');  // Добавляем возврат каретки для корректного переноса строк
+  }
+  Serial.write(c);
+  return 0;
+}
+// ----------------------------------------------------------------------------
+void Batt0Connect(bool conn_disc) // подключение/отключение батареи к схеме
+{
+  if(conn_disc)
+    digitalWrite(on0, HIGH);
+  else
+    digitalWrite(on0, LOW);
+}
+// ----------------------------------------------------------------------------
+void Batt0ChrgDisch(bool chrg_disch) // включение заряда/разряда
+{
+  if(chrg_disch)
+    digitalWrite(dis0, LOW);
+  else
+    digitalWrite(dis0, HIGH);
+}
+// ----------------------------------------------------------------------------
+void Batt0SetPwm(uint16_t pwm) // включение заряда/разряда
+{
+  analogWrite(pwm0, pwm);
+}
+// ----------------------------------------------------------------------------
