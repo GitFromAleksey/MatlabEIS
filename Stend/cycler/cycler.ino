@@ -56,7 +56,9 @@ typedef struct
 // текущие параметры
   float voltage;
   float current;
-  float target_current;
+  // float target_current;
+  int16_t pwm;
+  int16_t pwm_max;
 
   millis_t routine_millis;
   seconds_t relax_mesure; // ChargeMeasureLength // Длительность выдержки перед измерением напряжения, с
@@ -70,12 +72,6 @@ typedef struct
   float cycle_max_voltage;
   float cycle_min_voltage;
   uint8_t cycles_before_mesure; // MeasureCapacityCycles
-
-// параметры калибровки батареи
-  // float calib_charged_voltage; // 4.2f
-  // float calib_charge_current; // 5000 // Ток заряда 0,5 C = 0,8 A
-  // float calib_discharged_voltage; // 3.2f // 512 // Напряжение разряда
-  // float calib_disharge_current; // 500 // 1 C = 1,6 A // Ток разряда
 
   pid_regulator_t PID_Controller;
 
@@ -421,52 +417,6 @@ void SetOutputs() {
   analogWrite(pwm2, current[2]);
 }
 
-// ОБРАТНАЯ СВЯЗЬ
-/*void FeedbackTest() {
-  Serial.println();
-  Serial.print("Cycle ");
-  Serial.println(ChargeCycles[0]);
-  // Состояние
-  switch (BattState[0]) {
-    case 0: {
-      Serial.print("0 pause ");
-      break;
-    }
-    case 1: {
-      Serial.print("1 charge ");
-      break;
-    }
-    case 2: {
-      Serial.print("2 discharge ");
-      break;
-    }
-    case 3: {
-      Serial.print("3 measure dis ");
-      break;
-    }
-    case 4: {
-      Serial.print("4 finished ");
-      break;
-    }
-    case 5: {
-      Serial.print("5 measure ch ");
-      break;
-    }
-  }
-  Serial.println(dtCounter[0]);
-  // Напряжение
-  Serial.print("U0 ");
-  Serial.print(Ubatt[0]);
-  Serial.print(" ");
-  Serial.println(Ubatt[0] * 0.004839); // k пересчета 4.95/1023 = 0.004839  
-  // Ток
-  Serial.print("I0 ");
-  Serial.print(desiredCurrent[0]);
-  Serial.print(" ");
-  if (discharge[0]) Serial.print("d"); else Serial.print("c");
-  Serial.println(desiredCurrent[0] * 0.03922); // k пересчета 10.0/255 = 0.03922
-}*/
-
 void StartFeedback() {  // 3 кб/мин, 150 Мб/месяц
   Serial.println("Cycles 0;State 0;U 0;I 0;Cycles 1;State 1;U 1;I 1;Cycles 2;State 2;U 2;I 2");
 }
@@ -480,20 +430,18 @@ void Feedback(battery_t *bat)
     return;
   period = millis();
 
-  int current;
-  static char voltage_str[5];
+  Serial.print("BattNum:");Serial.print(bat->bat_num);Serial.print(";");
+  Serial.print("Current:");Serial.print(bat->current);Serial.print(";");
+  Serial.print("Voltage:");Serial.print(bat->voltage);Serial.print(";");
+  Serial.print("pwm:");Serial.print(bat->pwm);Serial.print(";");
+  Serial.print("BattState:");Serial.print(BATT_STATE_STR(bat->batt_state));Serial.print(";");
+  Serial.println();
 
-  current = (bat->batt_state == BATT_STATE_PRE_DISCHARGE)?(-bat->target_current):(bat->target_current);
-
-  dtostrf(bat->voltage, 2, 3, voltage_str);
-  printf("BattNum:%u;ChargeCycles:%u;Ubatt:%s;desiredCurrent:%d;BattState:%s\n",
-          bat->bat_num, ChargeCycles[bat->bat_num], voltage_str, current, BATT_STATE_STR(bat->batt_state));
-
-
-  Serial.println(I_Bat0.filtred);
-  Serial.println(AdcToVoltage(I_Bat0.filtred));
-  Serial.println(bat->current);
-
+  Serial.print("V_Bat0:");Serial.print(V_Bat0.filtred);Serial.print(";");
+  Serial.print("I_Bat0:");Serial.print(I_Bat0.filtred);Serial.print(";");
+  Serial.print("I_chrg:");Serial.print(bat->cycle_charge_current);Serial.print(";");
+  Serial.print("I_dischrg:");Serial.print(bat->cycle_discharge_current);Serial.print(";");
+  Serial.println();
 }
 
 // === ОСНОВНОЙ РАБОЧИЙ ЦИКЛ ===
@@ -527,8 +475,11 @@ void setup()
   ACS712_Init(&current_sensor_1, 5.0f, 1.0f, 0.04f);
   ACS712_Init(&current_sensor_2, 5.0f, 1.0f, 0.04f);
 
-  for(int i = 0; i < 100; ++i)
+  for(int i = 0; i < 1000; ++i)
   {
+    AdcFilter(&V_Bat0, analogRead(U0));
+    AdcFilter(&V_Bat1, analogRead(U1));
+    AdcFilter(&V_Bat2, analogRead(U2));
     AdcFilter(&I_Bat0, analogRead(I0));
     AdcFilter(&I_Bat1, analogRead(I1));
     AdcFilter(&I_Bat2, analogRead(I2));
@@ -573,7 +524,9 @@ void BatteryInit(battery_t *bat)
 
   bat->voltage = 0;
   bat->current = 0;
-  bat->target_current = 0;
+  // bat->target_current = 1.0f;
+  bat->pwm = 0;
+  bat->pwm_max = 1000;
 
   bat->routine_millis = millis();
   bat->relax_mesure; // ChargeMeasureLength // Длительность выдержки перед измерением напряжения, с
@@ -582,8 +535,8 @@ void BatteryInit(battery_t *bat)
   bat->min_lim_voltage = 3.0f;
 
 // параметры циклирования батареи
-  bat->cycle_charge_current     = 500;
-  bat->cycle_discharge_current  = 500;
+  bat->cycle_charge_current     = 3.0f;
+  bat->cycle_discharge_current  = 3.0f;
   bat->cycle_max_voltage        = 4.2f;
   bat->cycle_min_voltage        = 3.2f;
   bat->cycles_before_mesure     = 10; // MeasureCapacityCycles
@@ -620,17 +573,22 @@ void ChargeRegulator(battery_t *bat)
     // if (delta_oe > 1.0f) delta_oe = 1.0f;
   }
 
+// уставка тока 
   current = delta_oe * cycle_charge_current;
 
-  if(bat->target_current < current)
-    bat->target_current++;
+// плавная регулировка ШИМ
+  if(bat->current < current)
+    bat->pwm++;
   else
-    bat->target_current = (current<10)?(10):(current);
+    bat->pwm--;
 
-  // bat->current = ACS712_GetCurrent(&current_sensor_0, AdcToVoltage(I_Bat0.filtred)); // bat->target_current;
-  // bat->current = I_Bat0.filtred; // bat->target_current;
+// ограничения ШИМ
+  if(bat->pwm < 0)
+    bat->pwm = 0;
+  if(bat->pwm > bat->pwm_max)
+    bat->pwm = bat->pwm_max;
 
-  bat->set_pwm(bat->target_current);
+  bat->set_pwm(bat->pwm);
 }
 // ----------------------------------------------------------------------------
 void DischargeRegulator(battery_t *bat)
@@ -660,14 +618,36 @@ void DischargeRegulator(battery_t *bat)
 
   current = delta_oe * cycle_discharge_current;
 
-  if(bat->target_current < current)
-    bat->target_current++;
+  // if(bat->target_current < current)
+  //   bat->target_current++;
+  // else
+  //   bat->target_current = (current < 10)?(10):(current);
+
+// плавная регулировка ШИМ
+  if(fabs(bat->current) < current)
+    bat->pwm++;
   else
-    bat->target_current = (current < 10)?(10):(current);
+    bat->pwm--;
 
-  // bat->current = ACS712_GetCurrent(&current_sensor_0, AdcToVoltage(I_Bat0.filtred)); // bat->target_current;
+// ограничения ШИМ
+  if(bat->pwm < 0)
+    bat->pwm = 0;
+  if(bat->pwm > bat->pwm_max)
+    bat->pwm = bat->pwm_max;
 
-  bat->set_pwm(bat->target_current);
+  bat->set_pwm(bat->pwm);
+}
+// ----------------------------------------------------------------------------
+void BatteryChangeState(battery_t *bat, batt_state_t new_state)
+{
+  bat->pwm = 0;
+  bat->set_pwm(bat->pwm);
+
+  Serial.print("BattNum:");Serial.print(bat->bat_num);Serial.print(";");
+  Serial.print("ChangeState:");Serial.print(BATT_STATE_STR(bat->batt_state));
+  Serial.print("->");Serial.print(BATT_STATE_STR(new_state));Serial.println(";");
+
+  bat->batt_state = new_state;
 }
 // ----------------------------------------------------------------------------
 void BatteryRoutine(battery_t *bat)
@@ -683,28 +663,32 @@ void BatteryRoutine(battery_t *bat)
   bat->voltage = UbattFloat[0];
   bat->current = ACS712_GetCurrent(&current_sensor_0, AdcToVoltage(I_Bat0.filtred));
 
-
-
   switch(bat->batt_state)
   {
     case BATT_STATE_INIT:
-      bat->batt_connect(false);
-      bat->batt_chrg_disch(false);
-      bat->current = 0;
+      bat->pwm = 0;
+      bat->set_pwm(bat->pwm);
+      bat->batt_connect(true);
+      bat->batt_chrg_disch(true);
+
       if(--cycles == 0)
-      bat->batt_state = BATT_STATE_CHARGE;
+      {
+        BatteryChangeState(bat, BATT_STATE_PRE_DISCHARGE);
+      }
       break;
     case BATT_STATE_PRE_DISCHARGE:
       bat->batt_connect(true);
       bat->batt_chrg_disch(false);
-      // bat->target_current = bat->cycle_discharge_current;
-      // bat->current = bat->cycle_discharge_current;
-      // bat->set_pwm(bat->target_current);
+
       DischargeRegulator(bat);
       if(bat->voltage < bat->cycle_min_voltage)
       {
-        bat->batt_state = BATT_STATE_CHARGE;
+        BatteryChangeState(bat, BATT_STATE_DISCHARGE_RELAX);
       }
+      break;
+    case BATT_STATE_DISCHARGE_RELAX:
+      delay(1000);
+      BatteryChangeState(bat, BATT_STATE_CHARGE);
       break;
     case BATT_STATE_CHARGE:
       bat->batt_connect(true);
@@ -715,13 +699,12 @@ void BatteryRoutine(battery_t *bat)
       // или критическое максимальное напряжение
       if(bat->voltage > bat->cycle_max_voltage)
       {
-        bat->batt_state = BATT_STATE_CHARGE_RELAX;
+        BatteryChangeState(bat, BATT_STATE_CHARGE_RELAX);
       }
       break;
     case BATT_STATE_CHARGE_RELAX:
       delay(1000);
-      bat->batt_state = BATT_STATE_PRE_DISCHARGE;
-
+      BatteryChangeState(bat, BATT_STATE_PRE_DISCHARGE);
       break;
     default:
       break;

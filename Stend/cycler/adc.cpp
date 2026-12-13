@@ -14,7 +14,7 @@ const AdcCalibrationPoint cal_table[] =
   { 490, 2.40f },
   { 578, 3.00f },
   { 605, 2.97f },
-  { 645, 3.20f },
+  { 648, 3.20f },
   { 712, 3.43f },
   { 770, 3.60f },
   { 785, 3.72f },
@@ -22,7 +22,7 @@ const AdcCalibrationPoint cal_table[] =
   { 800, 3.83f },
   { 825, 4.00f },
   { 840, 4.10f },
-  { 859, 4.20f },
+  { 856, 4.20f },
   { 904, 4.43f }
 };
 #define TABLE_SIZE (sizeof(cal_table) / sizeof(cal_table[0]))
