@@ -9,7 +9,12 @@ typedef struct
 
 const AdcCalibrationPoint cal_table[] =
 {
+  { 400, 2.00f },
+  { 475, 2.33f },
+  { 490, 2.40f },
   { 578, 3.00f },
+  { 605, 2.97f },
+  { 645, 3.20f },
   { 712, 3.43f },
   { 770, 3.60f },
   { 785, 3.72f },
@@ -49,4 +54,15 @@ float AdcToVoltage(uint16_t adc_val)
   }
 
   return 0.0f;  // Защитный возврат
+}
+
+void AdcFilter(adc_channel_t *ch, uint16_t new_val)
+{
+  if( (ch->div == 0) || (ch->div > 6) )
+    ch->div = 3;
+
+  ch->raw = new_val;
+  ch->accum -= ch->accum>>ch->div;
+  ch->accum += ch->raw;
+  ch->filtred = ch->accum>>ch->div;
 }
