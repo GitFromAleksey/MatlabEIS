@@ -656,11 +656,22 @@ float GetCurrentBatt2(void) { return ACS712_GetCurrent(&current_sensor_2, AdcToV
 // ----------------------------------------------------------------------------
 static void CliStatus(int argc, char *argv[])
 {
-    // char msg[64];
-    // Пример форматированного вывода (можно подставить HAL_GetTick())
-    // snprintf(msg, sizeof(msg), "System OK. Args count: %d\r\n", argc);
-    // printf(msg);
-    Feedback(&Battery0);
+  battery_t *bat = NULL;
+
+  if(argc == 2)
+  {
+    int bat_num = atoi(argv[1]);
+
+    if(bat_num == 0)
+      bat = &Battery0;
+    else if(bat_num == 1)
+      bat = &Battery1;
+    else if(bat_num == 2)
+      bat = &Battery2;
+    else
+      return;
+    Feedback(bat);
+  }
 }
 // ----------------------------------------------------------------------------
 static void CliBattConnect(int argc, char *argv[])
@@ -756,6 +767,10 @@ static void CliBattSetStatus(int argc, char *argv[])
     int state = atoi(argv[2]);
     if(bat_num == 0)
       bat = &Battery0;
+    else if(bat_num == 1)
+      bat = &Battery1;
+    else if(bat_num == 2)
+      bat = &Battery2;
     else
       return;
 
@@ -787,6 +802,10 @@ static void CliBattInfo(int argc, char *argv[])
 
     if(bat_num == 0)
       bat = &Battery0;
+    else if(bat_num == 1)
+      bat = &Battery1;
+    else if(bat_num == 2)
+      bat = &Battery2;
     else
       return;
     
