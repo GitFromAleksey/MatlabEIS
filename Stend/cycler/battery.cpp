@@ -1,8 +1,72 @@
+#include <Arduino.h>
 #include "battery.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+
+#define LION    "LION"
+#define SODIUM  "SODIUM"
+#define NMC     "NMC"
+#define TI      "TITANAT"
+#define FE      "FERRUM"
+
+const char* BATT_TYPE_STR(battery_type_t batt_type)
+{
+  const char* ch = "ch";
+
+  switch (batt_type)
+  {
+    case BAT_LION:    ch = LION;    break;
+    case BAT_SODIUM:  ch = SODIUM;  break;
+    case BAT_NMC:     ch = NMC;     break;
+    case BAT_TI:      ch = TI;      break;
+    case BAT_FE:      ch = FE;      break;
+    default:
+      ch = "default";
+      break;
+  }
+
+  return ch;
+}
+// ----------------------------------------------------------------------------
+#define STATE_NONE        "STATE_NONE"
+#define INIT              "INIT"
+#define CHARGE            "CHARGE"
+#define CHARGE_IN_CYCLE   "CHARGE_IN_CYCLE"
+#define CHARGE_RELAX      "CHARGE_RELAX"
+#define DISCHARGE_RELAX   "DISCHARGE_RELAX"
+#define DISCHARGE_MESUR   "DISCHARGE_MESUR"
+#define PRE_DISCHARGE     "PRE_DISCHARGE"
+#define CHARGE_2          "CHARGE_2"
+#define DISCHARGE_FULL    "DISCHARGE_FULL"
+#define CALIB             "BATT_STATE_CALIB"
+// ----------------------------------------------------------------------------
+const char* BATT_STATE_STR(batt_state_t batt_mode)
+{
+  const char* ch = "ch";
+
+  switch (batt_mode)
+  {
+    case BATT_STATE_NONE:             ch = STATE_NONE;      break;
+    case BATT_STATE_INIT:             ch = INIT;            break;
+    case BATT_STATE_CHARGE:           ch = CHARGE;          break;
+    case BATT_STATE_CHARGE_IN_CYCLE:  ch = CHARGE_IN_CYCLE; break;
+    case BATT_STATE_CHARGE_RELAX:     ch = CHARGE_RELAX;    break;
+    case BATT_STATE_DISCHARGE_RELAX:  ch = DISCHARGE_RELAX; break;
+    case BATT_STATE_DISCHARGE_MESUR:  ch = DISCHARGE_MESUR; break;
+    case BATT_STATE_PRE_DISCHARGE:    ch = PRE_DISCHARGE;   break;
+    case BATT_STATE_CHARGE_2:         ch = CHARGE_2;        break;
+    case BATT_STATE_DISCHARGE_FULL:   ch = DISCHARGE_FULL;  break;
+    case BATT_STATE_CALIB:            ch = CALIB;           break;
+    default:
+      ch = "default";
+      break;
+  }
+
+  return ch;
+}
 // ----------------------------------------------------------------------------
 static battery_chemistry_t BatLion = 
 {
@@ -92,6 +156,41 @@ void BatteryChemistryInit(battery_t *bat, battery_type_t bat_type)
   bat->min_lim_voltage   = p_bat_chem->min_lim_voltage;
   bat->cycle_max_voltage = p_bat_chem->cycle_max_voltage;
   bat->cycle_min_voltage = p_bat_chem->cycle_min_voltage;
+}
+// ----------------------------------------------------------------------------
+void BatteryInfoPrint(battery_t *bat)
+{
+  for(int i = 0; i < 80; ++i)
+    Serial.print("-");
+  Serial.println();
+
+  Serial.print("batt_state:\t\t"); Serial.print(BATT_STATE_STR(bat->batt_state)); Serial.println(); // batt_state_t
+  Serial.print("bat_type:\t\t"); Serial.print(BATT_TYPE_STR(bat->bat_type)); Serial.println(); // battery_type_t
+  Serial.print("bat_num:\t\t"); Serial.print(bat->bat_num); Serial.println(); // uint8_t
+
+  // текущие параметры
+  Serial.print("voltage:\t\t"); Serial.print(bat->voltage); Serial.println(); // float
+  Serial.print("current:\t\t"); Serial.print(bat->current); Serial.println(); // float
+  // float target_current;
+  Serial.print("pwm:\t\t\t"); Serial.print(bat->pwm); Serial.println(); // int16_t
+  Serial.print("pwm_max:\t\t"); Serial.print(bat->pwm_max); Serial.println(); // int16_t
+
+  Serial.print("routine_millis:\t\t"); Serial.print(bat->routine_millis); Serial.println(); //millis_t
+  Serial.print("relax_mesure:\t\t"); Serial.print(bat->relax_mesure); Serial.println(); // seconds_t
+
+  Serial.print("max_lim_voltage:\t"); Serial.print(bat->max_lim_voltage); Serial.println(); // float
+  Serial.print("min_lim_voltage:\t"); Serial.print(bat->min_lim_voltage); Serial.println(); // float
+
+  // параметры циклирования батареи
+  Serial.print("cycle_charge_current:\t"); Serial.print(bat->cycle_charge_current); Serial.println(); // float
+  Serial.print("cycle_discharge_current:"); Serial.print(bat->cycle_discharge_current); Serial.println(); // float
+  Serial.print("cycle_max_voltage:\t"); Serial.print(bat->cycle_max_voltage); Serial.println(); // float
+  Serial.print("cycle_min_voltage:\t"); Serial.print(bat->cycle_min_voltage); Serial.println(); // float
+  Serial.print("cycles_before_mesure:\t"); Serial.print(bat->cycles_before_mesure); Serial.println(); // uint8_t
+
+  for(int i = 0; i < 80; ++i)
+    Serial.print("-");
+  Serial.println();
 }
 // ----------------------------------------------------------------------------
 

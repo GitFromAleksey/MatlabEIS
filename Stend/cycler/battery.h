@@ -28,7 +28,7 @@ typedef enum
 
 typedef enum
 {
-  BAT_LION,
+  BAT_LION = 0,
   BAT_SODIUM,
   BAT_NMC,
   BAT_TI,
@@ -84,6 +84,8 @@ typedef struct
 } battery_chemistry_t;
 
 void BatteryChemistryInit(battery_t *bat, battery_type_t bat_type);
+const char* BATT_STATE_STR(batt_state_t batt_mode);
+void BatteryInfoPrint(battery_t *bat);
 
 #ifdef __cplusplus
 }

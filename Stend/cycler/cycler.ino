@@ -100,41 +100,6 @@ ACS712_Handle_t current_sensor_2;
 
 float UbattFloat[BATTERIES_COUNT];         // уровни напряжения на батарейках
 
-#define INIT              "INIT"
-#define CHARGE            "CHARGE"
-#define CHARGE_IN_CYCLE   "CHARGE_IN_CYCLE"
-#define CHARGE_RELAX      "CHARGE_RELAX"
-#define DISCHARGE_RELAX   "DISCHARGE_RELAX"
-#define DISCHARGE_MESUR   "DISCHARGE_MESUR"
-#define PRE_DISCHARGE     "PRE_DISCHARGE"
-#define CHARGE_2          "CHARGE_2"
-#define DISCHARGE_FULL    "DISCHARGE_FULL"
-#define CALIB             "BATT_STATE_CALIB"
-
-const char* BATT_STATE_STR(batt_state_t batt_mode)
-{
-  const char* ch = "ch";
-
-  switch (batt_mode)
-  {
-    case BATT_STATE_INIT:             ch = INIT;            break;
-    case BATT_STATE_CHARGE:           ch = CHARGE;          break;
-    case BATT_STATE_CHARGE_IN_CYCLE:  ch = CHARGE_IN_CYCLE; break;
-    case BATT_STATE_CHARGE_RELAX:     ch = CHARGE_RELAX;    break;
-    case BATT_STATE_DISCHARGE_RELAX:  ch = DISCHARGE_RELAX; break;
-    case BATT_STATE_DISCHARGE_MESUR:  ch = DISCHARGE_MESUR; break;
-    case BATT_STATE_PRE_DISCHARGE:    ch = PRE_DISCHARGE;   break;
-    case BATT_STATE_CHARGE_2:         ch = CHARGE_2;        break;
-    case BATT_STATE_DISCHARGE_FULL:   ch = DISCHARGE_FULL;  break;
-    case BATT_STATE_CALIB:            ch = CALIB;           break;
-    default:
-      ch = "default";
-      break;
-  }
-
-  return ch;
-}
-
 // ИНИЦИАЛИЗАЦИЯ ПОРТОВ
 void InitPorts()
 {
@@ -181,7 +146,7 @@ void MeasureVoltage()
   I_Bat1.raw = analogRead(I1);
   I_Bat2.raw = analogRead(I2);
 
-  for(int i = 0; i < AdcChannelsSize; ++i)
+  for(uint8_t i = 0; i < AdcChannelsSize; ++i)
   {
     AdcFilter(AdcChannels[i], AdcChannels[i]->raw);
   }
@@ -239,7 +204,7 @@ void setup()
   InitPorts();
   // StartFeedback();
 
-  for(int i = 0; i < AdcChannelsSize; ++i)
+  for(uint8_t i = 0; i < AdcChannelsSize; ++i)
   {
     AdcChannels[i]->div     = 4;
     AdcChannels[i]->accum   = 0;
@@ -247,7 +212,7 @@ void setup()
     AdcChannels[i]->raw     = 0;
   }
 
-  for(int i = 0; i < AdcChannelsSize; ++i)
+  for(uint8_t i = 0; i < AdcChannelsSize; ++i)
   {
     AdcFilter(AdcChannels[i], AdcChannels[i]->raw);
   }
@@ -256,7 +221,7 @@ void setup()
   ACS712_Init(&current_sensor_1, 5.0f, 1.0f, 0.04f);
   ACS712_Init(&current_sensor_2, 5.0f, 1.0f, 0.04f);
 
-  for(int i = 0; i < 1000; ++i)
+  for(uint16_t i = 0; i < 1000; ++i)
   {
     AdcFilter(&V_Bat0, analogRead(U0));
     AdcFilter(&V_Bat1, analogRead(U1));
@@ -289,7 +254,7 @@ void loop()
     cli_rx_char(incomingByte);
   }
   cli_process();
-  for(int i = 0; i < BATTERIES_COUNT; ++i )
+  for(uint8_t i = 0; i < BATTERIES_COUNT; ++i )
   {
     BatteryRoutine(Batteries[i]);
   }
@@ -347,6 +312,14 @@ void BatteriesInit(battery_t *bat, battery_t *bat1, battery_t *bat2)
   bat2->set_pwm         = Batt2SetPwm;
   bat2->get_voltage     = GetVoltageBatt2;
   bat2->get_current     = GetCurrentBatt2;
+
+  BatteryChemistryInit(bat, BAT_SODIUM);
+  BatteryChemistryInit(bat1, BAT_NMC);
+  BatteryChemistryInit(bat2, BAT_FE);
+
+  BatteryInfoPrint(bat);
+  BatteryInfoPrint(bat1);
+  BatteryInfoPrint(bat2);
 }
 // ----------------------------------------------------------------------------
 void ChargeRegulator(battery_t *bat)
@@ -490,8 +463,10 @@ void BatteryRoutine(battery_t *bat)
       }
       break;
     case BATT_STATE_DISCHARGE_RELAX:
-      delay(1000);
-      BatteryChangeState(bat, BATT_STATE_CHARGE);
+      bat->batt_connect(true);
+      bat->batt_chrg_disch(true);
+      bat->pwm = 0;
+      bat->set_pwm(bat->pwm);
       break;
     case BATT_STATE_CHARGE:
       bat->batt_connect(true);
@@ -506,9 +481,10 @@ void BatteryRoutine(battery_t *bat)
       }
       break;
     case BATT_STATE_CHARGE_RELAX:
-      // delay(1000);
-      
-      // BatteryChangeState(bat, BATT_STATE_NONE);
+      bat->batt_connect(true);
+      bat->batt_chrg_disch(true);
+      bat->pwm = 0;
+      bat->set_pwm(bat->pwm);
       break;
     default:
       break;
