@@ -5,39 +5,11 @@
 #include <stdint.h>
 #include <avr/pgmspace.h>
 #include <avr/eeprom.h>
+#include "common.h"
 #include "adc.h"
 #include "acs712.h"
 #include "cli.h"
-
-FILE serial_stdout;
-
-typedef uint32_t millis_t;
-typedef uint32_t seconds_t;
-
-typedef enum
-{
-  BATT_STATE_NONE             = -1,
-  BATT_STATE_INIT             = 0,  // Состояние 0 = инициализация системы
-  BATT_STATE_CHARGE           = 1,  // Состояние 1 = заряд батареи
-  BATT_STATE_CHARGE_IN_CYCLE  = 2,  // Состояние 2 = разряд батареи в цикле
-  BATT_STATE_CHARGE_RELAX     = 3,  // Состояние 3 = выдержка перед измерением напряжения на батарее (разряд)
-  BATT_STATE_DISCHARGE_RELAX  = 5,  // Состояние 5 = выдержка перед измерением напряжения на батарее (заряд)
-  BATT_STATE_DISCHARGE_MESUR  = 6,  // Состояние 6 = разряд батареи постоянным током (измерительный)
-  BATT_STATE_PRE_DISCHARGE    = 11, // Состояние 11 = разряд батареи постоянным током (предварительный)
-  BATT_STATE_CHARGE_2         = 12, // Состояние 12 = заряд батареи
-  BATT_STATE_DISCHARGE_FULL   = 13,  // Состояние 13 = разряд батареи постоянным током (после полного заряда)
-  BATT_STATE_CALIB
-
-} batt_state_t;
-
-typedef enum
-{
-  BAT_LION,
-  BAT_SODIUM,
-  BAT_NMC,
-  BAT_TI,
-  BAT_FE
-} battery_type_t;
+#include "battery.h"
 
 typedef struct
 {
@@ -45,47 +17,9 @@ typedef struct
   uint16_t filtred;
 } adc_signal_t;
 
-typedef struct
-{
+FILE serial_stdout;
 
-} pid_regulator_t;
-
-typedef struct
-{
-  batt_state_t   batt_state; // режим работы батареи
-  battery_type_t bat_type;
-  uint8_t        bat_num;
-
-// текущие параметры
-  float voltage;
-  float current;
-  // float target_current;
-  int16_t pwm;
-  int16_t pwm_max;
-
-  millis_t routine_millis;
-  seconds_t relax_mesure; // ChargeMeasureLength // Длительность выдержки перед измерением напряжения, с
-
-  float max_lim_voltage; // 4.3f
-  float min_lim_voltage; // 3.0f
-
-// параметры циклирования батареи
-  float cycle_charge_current;
-  float cycle_discharge_current;
-  float cycle_max_voltage;
-  float cycle_min_voltage;
-  uint8_t cycles_before_mesure; // MeasureCapacityCycles
-
-  pid_regulator_t PID_Controller;
-
-  void (*batt_connect)(bool conn_disc); // подключение/отключение батареи к схеме
-  void (*batt_chrg_disch)(bool chrg_disch); // включение заряда/разряда
-  void (*set_pwm)(uint16_t pwm);
-  float (*get_voltage)(void);
-  float (*get_current)(void);
-
-} battery_t;
-#define ROUTINE_MILLIS    (millis_t)100u
+bool LoggingOn = true;
 
 battery_t Battery0;
 battery_t Battery1;
@@ -101,14 +35,16 @@ static void CliBattChrgDisch(int argc, char *argv[]);
 static void CliBattSetCurrent(int argc, char *argv[]);
 static void CliBattSetStatus(int argc, char *argv[]);
 static void CliBattInfo(int argc, char *argv[]);
+static void CliBattLogOn(int argc, char *argv[]);
 
 cli_command_t CliCmdTable[] = {
     {"status", "Get system uptime and state", CliStatus},
-    {"conn", "Connect battery. Batnum(0-2), Connect(1), DisConnect(0)", CliBattConnect},
+    {"conn", "\tConnect battery. Batnum(0-2), Connect(1), DisConnect(0)", CliBattConnect},
     {"chrgdis", "Batnum(0-2), Charge(1), Discharge(0) ", CliBattChrgDisch},
     {"setcur", "Batnum(0-2), Current(0-3000)mA", CliBattSetCurrent},
     {"setmode", "Batnum(0-2), Discharge(11), Charge(1), None(-1)", CliBattSetStatus},
-    {"info", "Batnum(0-2)", CliBattInfo}
+    {"info", "\tBatnum(0-2)", CliBattInfo},
+    {"logon", "\t1-on, 0-off", CliBattLogOn}
 };
 #define CLI_COMMANDS_SIZE (sizeof(CliCmdTable) / sizeof(cli_command_t))
 
@@ -279,6 +215,9 @@ void FeedBacks(battery_t **bats, uint8_t size)
     return;
   period = millis();
 
+  if(!LoggingOn)
+    return;
+
   for(int i = 0; i < size; ++i)
   {
     Feedback(bats[i]);
@@ -293,6 +232,8 @@ void setup()
   // Настраиваем поток вывода и назначаем его стандартным stdout
   fdev_setup_stream(&serial_stdout, serial_putchar, NULL, _FDEV_SETUP_WRITE);
   stdout = &serial_stdout;
+
+  Serial.println("Start system init...");
 
   delay(1000);
   InitPorts();
@@ -333,12 +274,14 @@ void setup()
   BatteriesInit(&Battery0, &Battery1, &Battery2);
 
   CliInit(CliCmdTable, CLI_COMMANDS_SIZE);
+
+  Serial.println("System init complete.");
 }
 
 // БЕСКОНЕЧНЫЙ ЦИКЛ
 void loop()
 {
-  static int bat_num = 0;
+  // static int bat_num = 0;
 
   while (Serial.available() > 0)
   {
@@ -531,10 +474,10 @@ void BatteryRoutine(battery_t *bat)
       BatteryChangeState(bat, BATT_STATE_INIT);
       break;
     case BATT_STATE_INIT:
-      // if(--cycles == 0)
-      // {
-      //   BatteryChangeState(bat, BATT_STATE_PRE_DISCHARGE);
-      // }
+      bat->batt_connect(true);
+      bat->batt_chrg_disch(true);
+      bat->pwm = 0;
+      bat->set_pwm(bat->pwm);
       break;
     case BATT_STATE_PRE_DISCHARGE:
       bat->batt_connect(true);
@@ -832,6 +775,16 @@ static void CliBattInfo(int argc, char *argv[])
     Serial.print("cycle_max_voltage:\t"); Serial.print(bat->cycle_max_voltage); Serial.println(); // float
     Serial.print("cycle_min_voltage:\t"); Serial.print(bat->cycle_min_voltage); Serial.println(); // float
     Serial.print("cycles_before_mesure:\t"); Serial.print(bat->cycles_before_mesure); Serial.println(); // uint8_t
+  }
+}
+// ----------------------------------------------------------------------------
+static void CliBattLogOn(int argc, char *argv[])
+{
+  if(argc == 2)
+  {
+    int on = atoi(argv[1]);
+
+    LoggingOn = (on == 1)?(true):(false);
   }
 }
 // ----------------------------------------------------------------------------
