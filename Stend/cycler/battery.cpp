@@ -7,10 +7,10 @@ extern "C" {
 
 
 #define LION    "LION"
-#define SODIUM  "SODIUM"
+#define SODIUM  "SOD"
 #define NMC     "NMC"
-#define TI      "TITANAT"
-#define FE      "FERRUM"
+#define TI      "TI"
+#define FE      "FER"
 
 const char* BATT_TYPE_STR(battery_type_t batt_type)
 {
@@ -31,17 +31,17 @@ const char* BATT_TYPE_STR(battery_type_t batt_type)
   return ch;
 }
 // ----------------------------------------------------------------------------
-#define STATE_NONE        "STATE_NONE"
+#define STATE_NONE        "NONE"
 #define INIT              "INIT"
 #define CHARGE            "CHARGE"
-#define CHARGE_IN_CYCLE   "CHARGE_IN_CYCLE"
+// #define CHARGE_IN_CYCLE   ""//"CHARGE_IN_CYCLE"
 #define CHARGE_RELAX      "CHARGE_RELAX"
-#define DISCHARGE_RELAX   "DISCHARGE_RELAX"
-#define DISCHARGE_MESUR   "DISCHARGE_MESUR"
-#define PRE_DISCHARGE     "PRE_DISCHARGE"
-#define CHARGE_2          "CHARGE_2"
-#define DISCHARGE_FULL    "DISCHARGE_FULL"
-#define CALIB             "BATT_STATE_CALIB"
+#define DISCHARGE_RELAX   "DIS_RELAX"
+// #define DISCHARGE_MESUR   ""//"DIS_MESUR"
+#define PRE_DISCHARGE     "PRE_DIS"
+// #define CHARGE_2          ""//"CHARGE_2"
+#define DISCHARGE_FULL    ""//"DISCHARGE_FULL"
+#define CALIB             ""//"BATT_STATE_CALIB"
 // ----------------------------------------------------------------------------
 const char* BATT_STATE_STR(batt_state_t batt_mode)
 {
@@ -52,14 +52,14 @@ const char* BATT_STATE_STR(batt_state_t batt_mode)
     case BATT_STATE_NONE:             ch = STATE_NONE;      break;
     case BATT_STATE_INIT:             ch = INIT;            break;
     case BATT_STATE_CHARGE:           ch = CHARGE;          break;
-    case BATT_STATE_CHARGE_IN_CYCLE:  ch = CHARGE_IN_CYCLE; break;
+    // case BATT_STATE_CHARGE_IN_CYCLE:  ch = CHARGE_IN_CYCLE; break;
     case BATT_STATE_CHARGE_RELAX:     ch = CHARGE_RELAX;    break;
     case BATT_STATE_DISCHARGE_RELAX:  ch = DISCHARGE_RELAX; break;
-    case BATT_STATE_DISCHARGE_MESUR:  ch = DISCHARGE_MESUR; break;
+    // case BATT_STATE_DISCHARGE_MESUR:  ch = DISCHARGE_MESUR; break;
     case BATT_STATE_PRE_DISCHARGE:    ch = PRE_DISCHARGE;   break;
-    case BATT_STATE_CHARGE_2:         ch = CHARGE_2;        break;
-    case BATT_STATE_DISCHARGE_FULL:   ch = DISCHARGE_FULL;  break;
-    case BATT_STATE_CALIB:            ch = CALIB;           break;
+    // case BATT_STATE_CHARGE_2:         ch = CHARGE_2;        break;
+    // case BATT_STATE_DISCHARGE_FULL:   ch = DISCHARGE_FULL;  break;
+    // case BATT_STATE_CALIB:            ch = CALIB;           break;
     default:
       ch = "default";
       break;
@@ -84,7 +84,7 @@ static battery_chemistry_t BatSodium =
   .bat_type   = BAT_SODIUM,
 
   .max_lim_voltage   = 4.2f,
-  .min_lim_voltage   = 3.1f,
+  .min_lim_voltage   = 1.4f,
 
   .cycle_max_voltage = 4.1f,
   .cycle_min_voltage = 1.5f

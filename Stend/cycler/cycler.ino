@@ -31,20 +31,22 @@ battery_t *Batteries[] = { &Battery0, &Battery1, &Battery2 };
 // CLI CMD Functions
 static void CliStatus(int argc, char *argv[]);
 static void CliBattConnect(int argc, char *argv[]);
-static void CliBattChrgDisch(int argc, char *argv[]);
+// static void CliBattChrgDisch(int argc, char *argv[]);
 static void CliBattSetCurrent(int argc, char *argv[]);
 static void CliBattSetStatus(int argc, char *argv[]);
 static void CliBattInfo(int argc, char *argv[]);
 static void CliBattLogOn(int argc, char *argv[]);
+// static void CliBattSetChemistry(int argc, char *argv[]);
 
 cli_command_t CliCmdTable[] = {
     {"status", "Get system uptime and state", CliStatus},
-    {"conn", "\tConnect battery. Batnum(0-2), Connect(1), DisConnect(0)", CliBattConnect},
-    {"chrgdis", "Batnum(0-2), Charge(1), Discharge(0) ", CliBattChrgDisch},
-    {"setcur", "Batnum(0-2), Current(0-3000)mA", CliBattSetCurrent},
-    {"setmode", "Batnum(0-2), Discharge(11), Charge(1), None(-1)", CliBattSetStatus},
+    {"conn", "\tConn bat. Batnum(0-2), Conn(1), DisCon(0)", CliBattConnect},
+    // {"chrgdis", "Batnum(0-2), Charge(1), Dis(0) ", CliBattChrgDisch},
+    {"setcur", "Batnum(0-2), Cur(0-3000)mA", CliBattSetCurrent},
+    {"setmode", "Batnum(0-2), Dis(11), Charge(1), None(-1)", CliBattSetStatus},
     {"info", "\tBatnum(0-2)", CliBattInfo},
-    {"logon", "\t1-on, 0-off", CliBattLogOn}
+    {"logon", "\t1-on, 0-off", CliBattLogOn},
+    // {"setchem", "", CliBattSetChemistry} // {"setchem", "Batnum(0-2), 0-Lion, 1-Sodium, 2-NMC, 3-Titanat, 4-Ferrum ", CliBattLogOn}
 };
 #define CLI_COMMANDS_SIZE (sizeof(CliCmdTable) / sizeof(cli_command_t))
 
@@ -314,8 +316,8 @@ void BatteriesInit(battery_t *bat, battery_t *bat1, battery_t *bat2)
   bat2->get_current     = GetCurrentBatt2;
 
   BatteryChemistryInit(bat, BAT_SODIUM);
-  BatteryChemistryInit(bat1, BAT_NMC);
-  BatteryChemistryInit(bat2, BAT_FE);
+  // BatteryChemistryInit(bat1, BAT_NMC);
+  // BatteryChemistryInit(bat2, BAT_FE);
 
   BatteryInfoPrint(bat);
   BatteryInfoPrint(bat1);
@@ -385,12 +387,13 @@ void DischargeRegulator(battery_t *bat)
     delta_oe = 1;
   else // снижение тока в конце заряда
   {
-    delta_oe = (voltage - cycle_min_voltage)/(3.25 - cycle_min_voltage);
+    delta_oe = (voltage - cycle_min_voltage)/(3.25 - cycle_min_voltage); // todo 3.25 заменить на переменную
     if (delta_oe < 0.0f) delta_oe = 0.0f;
     if (delta_oe > 1.0f) delta_oe = 1.0f;
   }
 
   current = delta_oe * cycle_discharge_current;
+  current = (current < 0.10)?(0.10):(current);
 
   // if(bat->target_current < current)
   //   bat->target_current++;
@@ -448,7 +451,7 @@ void BatteryRoutine(battery_t *bat)
       break;
     case BATT_STATE_INIT:
       bat->batt_connect(true);
-      bat->batt_chrg_disch(true);
+      bat->batt_chrg_disch(false);
       bat->pwm = 0;
       bat->set_pwm(bat->pwm);
       break;
@@ -621,28 +624,28 @@ static void CliBattConnect(int argc, char *argv[])
     }
 }
 // ----------------------------------------------------------------------------
-static void CliBattChrgDisch(int argc, char *argv[])
-{
-    if(argc == 3)
-    {
-      int bat_num = atoi(argv[1]);
-      int bat_chrg = atoi(argv[2]);
-      switch(bat_num)
-      {
-        case 0:
-          Battery0.batt_chrg_disch((bat_chrg == 0)?(false):(true));
-          printf("bat_num:%d, bat_conn:%d\n", bat_num, bat_chrg);
-          break;
-        default:
-          printf("%s: param error\r\n", __func__);
-          break;
-      }
-    }
-    else
-    {
-      printf("%s: param error\r\n", __func__);
-    }
-}
+// static void CliBattChrgDisch(int argc, char *argv[])
+// {
+//     if(argc == 3)
+//     {
+//       int bat_num = atoi(argv[1]);
+//       int bat_chrg = atoi(argv[2]);
+//       switch(bat_num)
+//       {
+//         case 0:
+//           Battery0.batt_chrg_disch((bat_chrg == 0)?(false):(true));
+//           printf("bat_num:%d, bat_conn:%d\n", bat_num, bat_chrg);
+//           break;
+//         default:
+//           printf("%s: param error\r\n", __func__);
+//           break;
+//       }
+//     }
+//     else
+//     {
+//       printf("%s: param error\r\n", __func__);
+//     }
+// }
 // ----------------------------------------------------------------------------
 static void CliBattSetCurrent(int argc, char *argv[])
 {
@@ -762,5 +765,49 @@ static void CliBattLogOn(int argc, char *argv[])
 
     LoggingOn = (on == 1)?(true):(false);
   }
+}
+// ----------------------------------------------------------------------------
+static void CliBattSetChemistry(int argc, char *argv[])
+{
+  battery_t *bat = nullptr;
+
+  if(argc == 3)
+  {
+
+    int bat_num = atoi(argv[1]);
+    int chem = atoi(argv[2]);
+
+    if(bat_num == 0)
+      bat = &Battery0;
+    else if(bat_num == 1)
+      bat = &Battery1;
+    else if(bat_num == 2)
+      bat = &Battery2;
+    else
+      return;
+
+    switch(chem)
+    {
+      case 0:
+        BatteryChemistryInit(bat, BAT_LION);
+        break;
+      case 1:
+        BatteryChemistryInit(bat, BAT_SODIUM);
+        break;
+      case 2:
+        BatteryChemistryInit(bat, BAT_NMC);
+        break;
+      case 3:
+        BatteryChemistryInit(bat, BAT_TI);
+        break;
+      case 4:
+        BatteryChemistryInit(bat, BAT_FE);
+        break;
+      default:
+        break;
+    }
+  }
+  if(bat != nullptr)
+    BatteryInfoPrint(bat);
 }
 // ----------------------------------------------------------------------------

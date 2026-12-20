@@ -4,8 +4,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define CLI_MAX_LINE_LEN  64  // Максимальная длина вводимой строки
-#define CLI_MAX_ARGS      9   // Максимальное количество аргументов
+#define CLI_MAX_LINE_LEN  32  // Максимальная длина вводимой строки
+#define CLI_MAX_ARGS      4   // Максимальное количество аргументов
 
 // Тип функции-обработчика команды
 typedef void (*cli_cmd_func_t)(int argc, char *argv[]);

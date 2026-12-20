@@ -15,14 +15,14 @@ typedef enum
   BATT_STATE_NONE             = -1,
   BATT_STATE_INIT             = 0,  // Состояние 0 = инициализация системы
   BATT_STATE_CHARGE           = 1,  // Состояние 1 = заряд батареи
-  BATT_STATE_CHARGE_IN_CYCLE  = 2,  // Состояние 2 = разряд батареи в цикле
+  // BATT_STATE_CHARGE_IN_CYCLE  = 2,  // Состояние 2 = разряд батареи в цикле
   BATT_STATE_CHARGE_RELAX     = 3,  // Состояние 3 = выдержка перед измерением напряжения на батарее (разряд)
   BATT_STATE_DISCHARGE_RELAX  = 5,  // Состояние 5 = выдержка перед измерением напряжения на батарее (заряд)
-  BATT_STATE_DISCHARGE_MESUR  = 6,  // Состояние 6 = разряд батареи постоянным током (измерительный)
+  // BATT_STATE_DISCHARGE_MESUR  = 6,  // Состояние 6 = разряд батареи постоянным током (измерительный)
   BATT_STATE_PRE_DISCHARGE    = 11, // Состояние 11 = разряд батареи постоянным током (предварительный)
-  BATT_STATE_CHARGE_2         = 12, // Состояние 12 = заряд батареи
-  BATT_STATE_DISCHARGE_FULL   = 13,  // Состояние 13 = разряд батареи постоянным током (после полного заряда)
-  BATT_STATE_CALIB
+  // BATT_STATE_CHARGE_2         = 12, // Состояние 12 = заряд батареи
+  // BATT_STATE_DISCHARGE_FULL   = 13,  // Состояние 13 = разряд батареи постоянным током (после полного заряда)
+  // BATT_STATE_CALIB
 
 } batt_state_t;
 
