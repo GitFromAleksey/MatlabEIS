@@ -1,0 +1,422 @@
+ROLE
+You are an experienced Python developer and embedded systems engineer.
+Design and write a Python package for cycling batteries (3 batteries:
+0, 1, 2) via an Arduino controller over a serial port, with coulometric
+capacity control, periodic low-current control measurements, relaxation
+after each phase, full exchange logging, interactive CLI, and a Web
+interface with live charts. Use pyserial. Dependencies are unrestricted
+(standard library + pyserial at minimum; loguru, FastAPI, Uvicorn,
+pydantic, etc. are allowed).
+
+GOAL
+For a selected battery, run a cycling session:
+  cycle = discharge -> charge;
+  the first cycle is combined with a low-current control measurement
+  (preceded by a full charge);
+  after every completed phase (charge or discharge) a passive
+  relaxation of fixed duration is performed;
+  once, after cycle N (N = control_every_n), a second control
+  measurement is performed;
+  all capacity values are logged; exchange is logged; all activity is
+  visible in the Web UI with live charts.
+Parallel sessions are allowed: multiple batteries may be active at the
+same time.
+
+ARCHITECTURE
+- Package with modules, e.g.:
+    battery_cycler/
+      __main__.py        # entry point, CLI
+      config.py          # JSON config loader
+      transport.py       # Serial transport, ">" prompt handling
+      protocol.py        # parsers for the controller formats
+      controller.py      # high-level commands (setcur, setmode, logon, ...)
+      cycler.py          # cycling logic, coulometry, control measurements
+      state.py           # per-battery session state + point ring buffer
+      dispatcher.py      # stream reader + dispatch by batnum
+      logger.py          # CSV logging (serial + capacity)
+      web.py             # FastAPI + Uvicorn + WebSocket + charts
+      cli.py             # interactive CLI (with help)
+- Windows and Linux support.
+- Tests are not required.
+- Serial constants (baudrate, read timeout) — constants in the script;
+  port name and cycle parameters — from JSON config.
+- Web runs in the SAME process as the Serial logic; shared state in
+  memory under a lock.
+
+EXCHANGE PROTOCOL (based on observed log)
+
+- Commands are sent to the port; the controller replies.
+- The ">" prompt may appear:
+    * before a command,
+    * after a command on a separate line,
+    * at the beginning of a stream line ("> BattNum:0;...").
+  Strip leading ">" and whitespace before parsing.
+- Data stream with logon 1 (one line per battery, ~1 Hz):
+    BattNum:0;Current:0.99;Voltage:3.49;pwm:29;BattState:CHARGE;
+  Field separator is ";". Current is in Amps, sign: charge > 0,
+  discharge < 0. Voltage is in Volts. pwm is int. BattState is an enum.
+- State change notification:
+    BattNum:0;ChangeState:CHARGE->CHARGE_RELAX;
+- Reply to setcur (different format — comma, lowercase):
+    bat_num:0, bat_conn:1.00mA
+  The number is the set current; the "mA" suffix in firmware is
+  incorrect (actually Amps: setcur 0 1000 -> 1.00). Use only for
+  RX logging; do not use for logic or coulometry.
+- Reply to info <batnum> is MULTI-LINE, fields key:<tab><tab>value,
+  ~16 lines, terminated by a ">" line. Useful fields for logic:
+  batt_state, voltage, current.
+- Reply to logon 0 is silent (only ">").
+- Reply to logon 1 immediately starts the stream; the first line may
+  begin with ">".
+- After setmode the controller sends a ChangeState notification.
+- A single setcur sets the current SIMULTANEOUSLY FOR BOTH CHARGE
+  AND DISCHARGE (in info, both cycle_*_current fields are updated
+  after one setcur). Therefore setcur is re-issued before each phase
+  with the required value.
+- After sending a command, wait >= 10 ms; the actual reply arrives
+  in ~0.2–0.4 s.
+- Do not handle controller errors; unparseable lines are written to
+  CSV as-is.
+
+PARSING (based on observed log formats)
+- A line starting with "BattNum:" (uppercase) and containing ";":
+    * contains "ChangeState:" -> state change notification;
+    * otherwise               -> stream data record;
+  Field separator is ";". Fields: BattNum, Current, Voltage, pwm,
+  BattState.
+- A line starting with "bat_num:" (lowercase, comma) is the setcur
+  reply. Log it as RX; do not use it for coulometry.
+- Multi-line info reply: collect lines until ">", parse key:value
+  (ignore tabs/spaces after ":").
+- At startup (before our first command) the controller emits a
+  multi-line dump for all batteries and several stream records on
+  its own — log them as RX; do not start cycling from them.
+- In serial.csv, raw is written WITHOUT trailing CR/LF, but WITH the
+  leading ">" if it was present in the received line.
+- batnum field in serial.csv: empty for lines without a battery
+  (multiline dump, "Start system init...", "----"); for
+  "bat_num:<tab><tab>N" — parsed into batnum=N.
+
+CONTROLLER COMMANDS (used by the program)
+- setmode <batnum> <-1|1|11>  — -1: no mode, 1: charge, 11: discharge.
+- setcur  <batnum> <mA>       — set current, 0..3000 mA; sets charge
+                                 and discharge current simultaneously.
+- logon <0|1>                 — enable/disable the data stream.
+- info <batnum>, status       — diagnostics only.
+- chrgdis — DO NOT use (legacy).
+- conn — DO NOT use at all (the controller connects by itself).
+- logon — sent ONCE at program start (logon 1). logon 0 is NOT sent,
+  not even in finally; rely on the Serial port being closed at exit.
+
+CONTROLLER STATES (observed)
+- NONE, INIT, CHARGE, PRE_DIS, CHARGE_RELAX, DIS_RELAX.
+  * CHARGE         — active charge.
+  * CHARGE_RELAX   — charge completed, idle (natural charge end).
+  * PRE_DIS        — active discharge (current ramps up to setpoint
+                     over ~5–10 s).
+  * DIS_RELAX      — discharge completed, idle (natural discharge end).
+  * INIT           — idle/waiting.
+  * NONE           — transient.
+- After setmode N -1 the controller emits TWO ChangeState
+  notifications in sequence: <state> -> NONE -> INIT.
+
+PHASE COMPLETION DETECTION
+- Charge completion: ChangeState target is CHARGE_RELAX.
+- Discharge completion: ChangeState target is DIS_RELAX.
+- After setmode N -1: wait for the second notification, ending in
+  NONE -> INIT (session end).
+- Unknown target states — log a warning, do not end the phase.
+- Do not treat a long PRE_DIS with ramping current as an error.
+- Echoes of our own setmode (INIT->CHARGE, CHARGE->PRE_DIS,
+  CHARGE_RELAX->PRE_DIS, PRE_DIS->NONE, DIS_RELAX->NONE, NONE->INIT
+  emitted by our own setmode calls) are not "natural" transitions and
+  must not trigger phase completion unless they match the rules above.
+
+RELAXATION (after EVERY completed phase)
+- Passive wait: no commands are sent; the stream is logged to
+  serial.csv; capacity is NOT integrated.
+- Duration from JSON:
+    relax_after_charge_s    — after any completed charge;
+    relax_after_discharge_s — after any completed discharge.
+- Applied after each of the following transitions:
+    (a) pre-charge (before the first control discharge);
+    (b) first control discharge (before the top-up charge);
+    (c) top-up charge after control_first (before cycle 2);
+    (d) each normal discharge (before the normal charge);
+    (e) each normal charge (before the next discharge);
+    (f) control_after_N discharge (before its top-up charge);
+    (g) top-up charge after control_after_N (before cycle N+1).
+- If the battery spontaneously leaves *_RELAX during relaxation
+  (e.g. goes to INIT), ignore that and finish the remaining wait time.
+
+CYCLING LOGIC (for one battery N)
+Session parameters (from JSON):
+    normal_current_mA     — current for normal charge and normal discharge
+    control_current_mA    — current for control discharges (low)
+    num_cycles            — total number of cycles
+    control_every_n       — N: perform one control measurement after cycle N
+    charge/discharge current for normal phases = normal_current_mA
+    (a single setcur sets both; re-issued before each phase)
+
+Cycle 1 = control measurement:
+  1) setcur N normal_current_mA
+  2) setmode N 1                       # pre-charge
+  3) wait CHARGE_RELAX (timeout timeout_charge_s)
+  4) relax relax_after_charge_s        # step (a)
+  5) setcur N control_current_mA
+  6) setmode N 11                      # control discharge
+  7) integrate capacity during PRE_DIS
+  8) wait DIS_RELAX (timeout timeout_discharge_s)
+  9) relax relax_after_discharge_s     # step (b)
+ 10) setcur N normal_current_mA
+ 11) setmode N 1                       # top-up charge
+ 12) wait CHARGE_RELAX (timeout timeout_charge_s)
+ 13) relax relax_after_charge_s        # step (c)
+ 14) write capacity.csv row: cycle=1, kind=control_first,
+     control_current_mA=<low>, capacity_mAh=<integrated>
+
+Normal cycle k (2 <= k <= num_cycles):
+  1) setcur N normal_current_mA
+  2) setmode N 11                      # discharge
+  3) integrate capacity during PRE_DIS
+  4) wait DIS_RELAX (timeout timeout_discharge_s)
+  5) relax relax_after_discharge_s     # step (d)
+  6) setcur N normal_current_mA
+  7) setmode N 1                       # charge
+  8) wait CHARGE_RELAX (timeout timeout_charge_s)
+  9) relax relax_after_charge_s        # step (e)
+ 10) write capacity.csv row: cycle=k, kind=cycle_discharge,
+     capacity_mAh=<integrated>
+
+Control measurement after cycle N (once):
+  Performed right after step 13 (or step 9 for cycle N = k),
+  i.e. after cycle N's charge and its relaxation. Do NOT perform an
+  additional full charge before it — the battery has just been
+  charged.
+  a) setcur N control_current_mA
+  b) setmode N 11                      # control discharge (low)
+  c) integrate capacity during PRE_DIS
+  d) wait DIS_RELAX (timeout timeout_discharge_s)
+  e) relax relax_after_discharge_s     # step (f)
+  f) setcur N normal_current_mA
+  g) setmode N 1                       # top-up charge
+  h) wait CHARGE_RELAX (timeout timeout_charge_s)
+  i) relax relax_after_charge_s        # step (g)
+  j) write capacity.csv row: cycle=N, kind=control_after_N,
+     control_current_mA=<low>, capacity_mAh=<integrated>
+  Then cycle N+1 starts (if N < num_cycles), counter does not reset.
+
+Session end:
+  - After num_cycles completed (plus control_after_N if it fell on
+    the last cycle):
+      setmode N -1
+      wait for the second notification ending in NONE -> INIT
+      session closes, battery free for a new start.
+  - If control_every_n > num_cycles: log a warning, control_after_N
+    is skipped; control_first still runs.
+  - If control_every_n == 1: both control_first (cycle 1) and
+    control_after_N (after cycle 1) run as two separate measurements.
+
+COULOMETRY
+- Current source: Current field of the stream (Amps). Convert to mA
+  during integration: abs(Current_A) * 1000.
+- Integration method: rectangles (left/right edge).
+- Integrate ONLY while BattState is in {PRE_DIS} (add DISCHARGE if it
+  appears). Do NOT integrate in INIT, NONE, CHARGE, CHARGE_RELAX,
+  DIS_RELAX.
+- dt_s taken from the reception time of records for the SPECIFIC
+  BattNum (batteries interleave; do not use the overall stream).
+- Formula (mAh):
+    capacity_mAh += abs(Current_A) * 1000 * dt_s / 3600
+- Small "tail" currents near the end of discharge (e.g. -0.07 A just
+  before DIS_RELAX) DO count — they are part of the capacity.
+- Reset the integration buffer at the start of each discharge phase
+  (control_first, control_after_N, or normal).
+
+CONCURRENCY
+- Parallel sessions are allowed: multiple batteries may be active at
+  the same time (controller supports this; each battery has its own
+  setmode/setcur/pwm).
+- Single global stream reader: reads lines from Serial, parses them,
+  dispatches by BattNum to the corresponding session.
+- Lock (threading.Lock) on Serial write and on shared state accessed
+  by CLI and Web.
+- logon 1 is sent ONCE at program start; logon 0 is never sent; the
+  port is closed at program exit.
+- Duplicate start for the same battery: return "bat N already running"
+  (CLI and Web), do not create a new session.
+- stop <batnum>: setmode N -1 for that battery only; session closes
+  with kind=stopped. Other sessions continue.
+- stop all: stop all active batteries.
+- Serial disconnect: ALL active sessions -> kind=error, close all.
+- Per-battery timeout applies to the ENTIRE phase.
+
+JSON CONFIG (example fields)
+  {
+    "port": "/dev/ttyACM0",        // or "COM3"
+    "baudrate": 115200,            // default constant in the script
+    "web_host": "0.0.0.0",
+    "web_port": 8000,
+    "logs_dir": "logs",
+    "relax_after_charge_s": 300,
+    "relax_after_discharge_s": 300,
+    "timeout_charge_s": 14400,
+    "timeout_discharge_s": 14400,
+    "batteries": [
+      {
+        "batnum": 0,
+        "normal_current_mA": 1000,
+        "control_current_mA": 100,
+        "num_cycles": 10,
+        "control_every_n": 5
+      },
+      { "batnum": 1, ... },
+      { "batnum": 2, ... }
+    ]
+  }
+
+LOGGING (CSV)
+- Per session, its own directory created at start:
+    logs/run_YYYY-MM-DD_HH-MM-SS/
+        serial.csv
+        capacity.csv
+  On name collision append _1, _2, ...
+  (logs_dir from config; each start <batnum> creates a new run dir;
+  with parallel sessions there may be several run dirs at the same
+  time — one per active session).
+- serial.csv:
+    timestamp;direction;batnum;raw
+  direction ∈ {TX, RX}; raw is written without trailing CR/LF,
+  but with leading ">" if present; batnum is empty for lines
+  without a battery.
+- capacity.csv:
+    timestamp;batnum;cycle;kind;charge_current_mA;discharge_current_mA;
+    control_current_mA;capacity_mAh;duration_s;note
+  kind ∈ {cycle_discharge, control_first, control_after_N, error, stopped}
+  * charge_current_mA   — current used for the charge in this phase
+                          (= normal_current_mA, or empty for stopped/error);
+  * discharge_current_mA — current used for the discharge in this phase
+                          (= normal_current_mA for cycle_discharge;
+                          = control_current_mA for control_*);
+  * control_current_mA  — set for control_first / control_after_N;
+                          empty for cycle_discharge;
+  * capacity_mAh        — integrated capacity of the discharge in this
+                          phase (empty for stopped/error);
+  * duration_s          — time since session start up to this row;
+  * note                — free-form; for error: reason=timeout|serial_disconnect;
+                          for stopped: reason=user;
+  One row per completed discharge (normal or control); plus one row on
+  error or stop.
+- Append mode; header written once per file at creation.
+- ISO-8601 timestamps.
+- Logs are flushed after each row.
+
+CLI
+- Interactive CLI (stdin), English, brief help.
+- Commands:
+    help             — brief command list (English, no sub-topics)
+    start <batnum>   — start a cycling session for battery N (0, 1, 2)
+    stop <batnum>    — stop session for battery N (setmode N -1)
+    stop all         — stop all active sessions
+    status           — show sessions and controller state
+    quit             — exit
+- Duplicate start -> "bat N already running".
+- Key events mirrored to stdout.
+
+WEB INTERFACE
+- FastAPI + Uvicorn, same process as Serial logic.
+- web_host / web_port from config (default 0.0.0.0:8000).
+- No authentication.
+- One page with:
+    * cards for batteries 0, 1, 2 (always shown; even when idle
+      show the latest BattState from the stream);
+    * each card: current BattState, Voltage (V, 2 dp), Current (A,
+      2 dp), pwm, phase name (pre-charge / relax / control discharge /
+      top-up charge / discharge / charge / idle / error / stopped),
+      current cycle number and total, session duration (from start
+      to now for active sessions, final for closed ones),
+      last measured capacity from capacity.csv;
+    * common block: controller status (uptime if available);
+    * history table: last 200 rows aggregated from capacity.csv files
+      created in the CURRENT program run (all logs/run_*/capacity.csv
+      under logs_dir created after this program started), sorted by
+      timestamp desc; show the run_.../ directory name;
+    * controls: start <batnum>, stop <batnum>, stop all.
+- Real-time updates via WebSocket.
+
+CHARTS (live, in the WEB UI)
+- Library: Chart.js.
+- For each battery card, three live charts:
+    (a) Voltage vs time
+    (b) Current vs time
+    (c) Cumulative capacity vs time (during the current discharge
+        phase; reset at the start of each discharge)
+- One extra bar chart per battery:
+    (e) Capacity per cycle — bars from the current session's
+        completed measurements (control_first, control_after_N,
+        cycle_discharge); values from the in-memory point buffer
+        plus the last 200 capacity.csv rows.
+- (g), (d) pwm and power charts are optional and can be added later;
+  not implemented by default.
+- Source of chart points: in-memory ring buffer per battery, filled
+  by the stream reader on each stream record
+  (timestamp, voltage, current, pwm, state, cumulative capacity if
+  currently integrating). WebSocket pushes new points in real time.
+- On page reload, points are restored from the in-memory buffer if
+  the session is still active, otherwise from serial.csv of that
+  session.
+- Time window selector: "last 5 min / 15 min / 1 h / whole session";
+  default: last 15 min for active sessions, whole session for closed
+  ones.
+- Downsampling: server-side min/max/avg bucketing to ~2000 points per
+  chart (for long sessions) so the browser remains responsive.
+- Annotations / markers on the charts:
+    * vertical lines at cycle boundaries (with cycle number);
+    * highlighted periods of control measurements (low-current
+      discharge);
+    * highlighted periods of relaxation (CHARGE_RELAX / DIS_RELAX);
+    * markers at state transitions
+      (CHARGE -> CHARGE_RELAX -> PRE_DIS -> DIS_RELAX).
+- Button "Download capacity.csv" for the current session under each
+  card.
+
+ERRORS & TIMEOUTS
+- Fatal for a session (session closes with kind=error):
+    * phase timeout (timeout_charge_s / timeout_discharge_s);
+    * Serial disconnect (affects ALL active sessions at once).
+- Non-fatal:
+    * unparseable line — logged to serial.csv as RX, no action;
+    * unexpected BattState (outside INIT, NONE, CHARGE, PRE_DIS,
+      CHARGE_RELAX, DIS_RELAX) — warning in log, session continues.
+- On phase timeout: setmode N -1, message to CLI + Web + log,
+  session kind=error, close session.
+- On serial disconnect: all active sessions -> kind=error, close all,
+  message to CLI + Web + log.
+- After an error the session closes; the user must start again
+  explicitly.
+- On user stop: kind=stopped, session closes.
+
+RUN PARAMETERS
+- python -m battery_cycler --config config.json
+- On startup: open port, wait for controller readiness ("MCU CLI
+  Ready" / ">" prompt, or a short configurable delay), send logon 1
+  once, start the stream reader.
+- On Ctrl+C / normal exit: stop all active sessions (setmode N -1
+  for each active battery), close the port, flush CSV. logon 0 is
+  NOT sent.
+
+DO NOT
+- Do not use chrgdis.
+- Do not call conn (never — including finally).
+- Do not send logon 0 (never — including finally).
+- Do not handle controller ERR replies.
+- Do not write tests.
+- Do not introduce timeouts beyond timeout_charge_s / timeout_discharge_s.
+- Do not use the setcur reply (bat_num:N, bat_conn:X) as a current
+  source — log it as RX only.
+- Do not require an explicit conn 1 at the start.
+- Do not integrate capacity during relaxation (CHARGE_RELAX,
+  DIS_RELAX) or in INIT/NONE/CHARGE.
+- Do not perform an extra full charge before control_after_N (per
+  the answer G2(a): the battery was just charged by cycle N).
+- Do not reset the cycle counter on control_after_N.
