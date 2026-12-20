@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 // Чувствительность для версии на 20А составляет 100 мВ/А (0.1 В/А)
-#define ACS712_20A_SENSITIVITY  0.200f 
+#define ACS712_20A_SENSITIVITY  0.100f 
 
 typedef struct {
     float zero_voltage;      // Напряжение на выходе датчика при токе 0 А (обычно ~2.5 В)
