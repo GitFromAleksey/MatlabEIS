@@ -1,0 +1,325 @@
+ROLE
+You are an experienced Python developer and embedded systems engineer.
+Design and write a Python package for measuring the capacity / state of
+charge (SoC) of three batteries (0, 1, 2) via an Arduino controller over
+a serial port. Use pyserial. Dependencies are unrestricted (standard
+library + pyserial at minimum; loguru, FastAPI, Uvicorn, pydantic, etc.
+are allowed).
+
+GOAL
+For each selected battery, run a measurement session:
+  1) full charge at charge_current_mA;
+  2) relaxation (fixed time from config, passive wait);
+  3) discharge at discharge_current_mA with coulometric capacity
+     integration;
+  4) relaxation (fixed time from config, passive wait);
+  5) charge to 50% SoC at soc50_charge_current_mA (coulometric target
+     = 0.5 * measured_capacity_mAh);
+  6) close the session.
+Parallel sessions are allowed: multiple batteries may be active
+simultaneously. Provide interactive CLI, Web interface, CSV logging.
+
+ARCHITECTURE
+- Package with modules, e.g.:
+    capacity_meter/
+      __main__.py        # entry point, CLI
+      config.py          # JSON config loader
+      transport.py       # Serial transport, ">" prompt handling
+      protocol.py        # parsers for the controller formats
+      controller.py      # high-level commands (setcur, setmode, logon, ...)
+      meter.py           # "charge -> relax -> discharge -> relax -> soc50"
+      state.py           # per-battery session state
+      dispatcher.py      # stream reader + dispatch by batnum
+      logger.py          # CSV logging (serial + capacity)
+      web.py             # FastAPI + WebSocket
+      cli.py             # interactive CLI (with help)
+- Windows and Linux support.
+- Tests are not required.
+- Serial constants (baudrate, read timeout) — constants in the script;
+  port name and measurement parameters — from JSON config.
+- Web runs in the SAME process as the Serial logic; shared state in
+  memory under a lock.
+
+EXCHANGE PROTOCOL (based on observed log)
+
+- Commands are sent to the port; the controller replies.
+- The ">" prompt may appear:
+    * before a command,
+    * after a command on a separate line,
+    * at the beginning of a stream line ("> BattNum:0;...").
+  Strip leading ">" and whitespace before parsing.
+- Data stream with logon 1 (one line per battery, ~1 Hz):
+    BattNum:0;Current:0.99;Voltage:3.49;pwm:29;BattState:CHARGE;
+  Field separator is ";". Current is in Amps, sign: charge > 0,
+  discharge < 0. Voltage is in Volts. pwm is int. BattState is an enum.
+- State change notification:
+    BattNum:0;ChangeState:CHARGE->CHARGE_RELAX;
+- Reply to setcur (different format — comma, lowercase):
+    bat_num:0, bat_conn:1.00mA
+  The number is the set current; the "mA" suffix in firmware is
+  incorrect (actually Amps: setcur 0 1000 -> 1.00). Use only for
+  RX logging; do not use for logic or coulometry.
+- Reply to info <batnum> is MULTI-LINE, fields key:<tab><tab>value,
+  ~16 lines, terminated by a ">" line. Useful fields for logic:
+  batt_state, voltage, current.
+- Reply to logon 0 is silent (only ">").
+- Reply to logon 1 immediately starts the stream; the first line may
+  begin with ">".
+- After setmode the controller sends a ChangeState notification.
+- A single setcur sets the current SIMULTANEOUSLY FOR BOTH CHARGE
+  AND DISCHARGE (in info, both cycle_*_current fields are updated
+  after one setcur). Therefore setcur is re-issued before each phase
+  with the required value.
+- After sending a command, wait >= 10 ms; the actual reply arrives
+  in ~0.2–0.4 s.
+- Do not handle controller errors; unparseable lines are written to
+  CSV as-is.
+
+PARSING (based on observed log formats)
+- A line starting with "BattNum:" (uppercase) and containing ";":
+    * contains "ChangeState:" -> state change notification;
+    * otherwise               -> stream data record;
+  Field separator is ";". Fields: BattNum, Current, Voltage, pwm,
+  BattState.
+- A line starting with "bat_num:" (lowercase, comma) is the setcur
+  reply. Log it as RX; do not use it for coulometry.
+- Multi-line info reply: collect lines until ">", parse key:value
+  (ignore tabs/spaces after ":").
+- At startup (before our first command) the controller emits a
+  multi-line dump for all batteries and several stream records on
+  its own — log them as RX; do not start measurements from them.
+- In serial.csv, raw is written WITHOUT trailing CR/LF, but WITH the
+  leading ">" if it was present in the received line.
+- batnum field in serial.csv: empty for lines without a battery
+  (multiline dump, "Start system init...", "----"); for
+  "bat_num:<tab><tab>N" — parsed into batnum=N.
+
+CONTROLLER COMMANDS (used by the program)
+- setmode <batnum> <-1|1|11>  — -1: no mode, 1: charge, 11: discharge.
+- setcur  <batnum> <mA>       — set current, 0..3000 mA; sets charge
+                                 and discharge current simultaneously.
+- logon <0|1>                 — enable/disable the data stream.
+- info <batnum>               — optional, for diagnostics only.
+- status                      — optional, for diagnostics only.
+- chrgdis — DO NOT use (legacy).
+- conn — DO NOT use at all: the controller connects by itself; the
+  program never sends conn.
+- logon — sent ONCE at program start (logon 1). logon 0 is NOT sent,
+  not even in finally; rely on the Serial port being closed at exit.
+
+CONTROLLER STATES (observed)
+- NONE, INIT, CHARGE, PRE_DIS, CHARGE_RELAX, DIS_RELAX.
+  * CHARGE         — active charge.
+  * CHARGE_RELAX   — charge completed, idle (natural charge end).
+  * PRE_DIS        — active discharge (current ramps up to setpoint
+                     over ~5–10 s).
+  * DIS_RELAX      — discharge completed, idle (natural discharge end).
+  * INIT           — idle/waiting.
+  * NONE           — transient.
+- After setmode N -1 the controller emits TWO ChangeState
+  notifications in sequence: <state> -> NONE -> INIT.
+
+PHASE COMPLETION DETECTION
+- Charge completion: ChangeState target is CHARGE_RELAX.
+- Discharge completion: ChangeState target is DIS_RELAX.
+- After setmode N -1: wait for the second notification, ending in
+  NONE -> INIT (session end).
+- For unknown target states — log a warning, do not end the phase.
+- Do not treat a long PRE_DIS with ramping current as an error.
+- Echoes of our own setmode (INIT->CHARGE, CHARGE->PRE_DIS,
+  CHARGE_RELAX->PRE_DIS, PRE_DIS->NONE, DIS_RELAX->NONE, NONE->INIT
+  emitted by our own setmode calls) are not "natural" transitions and
+  must not trigger phase completion unless they match the rules above.
+
+MEASUREMENT LOGIC (for one battery N)
+Session steps:
+  1. setcur N charge_current_mA
+  2. setmode N 1                     # charge
+  3. wait for CHARGE_RELAX (timeout timeout_charge_s)
+  4. passive wait relax_after_charge_s
+     (stream is logged, NO capacity integration during relaxation)
+  5. setcur N discharge_current_mA
+  6. setmode N 11                    # discharge
+  7. integrate discharge capacity; wait for DIS_RELAX
+     (timeout timeout_discharge_s)
+  8. passive wait relax_after_discharge_s
+  9. write a "measure" row to capacity.csv
+ 10. soc50 charge:
+     a. target_mAh = 0.5 * measured_capacity_mAh
+     b. setcur N soc50_charge_current_mA
+     c. setmode N 1                  # charge
+     d. integrate charged_mAh
+     e. stop when charged_mAh >= target_mAh: send setmode N -1
+        OR when CHARGE_RELAX arrives first (battery was nearly full):
+          accept as-is, log a warning, send setmode N -1 if not
+          already relaxed
+     f. write a "soc50_charge" row to capacity.csv
+ 11. setmode N -1 (if not already sent)
+ 12. wait for NONE -> INIT (session end)
+ 13. session closes (battery free for a new start)
+
+- Session duration (duration_s) = time from step 1 to step 13
+  (includes charge, both relaxations, discharge, soc50 charge, and
+  the final setmode -1 / NONE->INIT wait).
+- Parallel sessions: each battery has its own session object, its own
+  timeout timer, its own integration buffers.
+
+COULOMETRY
+- Current source: Current field of the stream (Amps). Convert to mA
+  during integration: abs(Current_A) * 1000.
+- Integration method: rectangles (left/right edge).
+- For measurement discharge: integrate ONLY while BattState is in
+  {PRE_DIS} (add DISCHARGE if it appears).
+- For soc50 charge: integrate ONLY while BattState is in {CHARGE}.
+- Do NOT integrate in INIT, NONE, CHARGE_RELAX, DIS_RELAX.
+- dt_s taken from the reception time of records for the SPECIFIC
+  BattNum (batteries interleave; do not use the overall stream).
+- Formula (mAh):
+    capacity_mAh += abs(Current_A) * 1000 * dt_s / 3600
+- Small "tail" currents near the end of discharge (e.g. -0.07 A just
+  before DIS_RELAX) DO count — they are part of the capacity.
+
+CONCURRENCY
+- Parallel sessions are allowed: multiple batteries may be active at
+  the same time (controller supports this; each battery has its own
+  setmode/setcur/pwm).
+- Single global stream reader: reads lines from Serial, parses them,
+  dispatches by BattNum to the corresponding session.
+- Lock (threading.Lock) on Serial write and on shared state accessed
+  by CLI and Web.
+- logon 1 is sent ONCE at program start; logon 0 is never sent; the
+  port is closed at program exit.
+- Duplicate start for the same battery: return "bat N already running"
+  (CLI and Web), do not create a new session.
+- stop <batnum>: setmode N -1 for that battery only; session closes
+  with kind=stopped. Other sessions continue.
+- stop all: stop all active batteries.
+- Serial disconnect: ALL active sessions -> kind=error, close all.
+- Per-battery timeout applies to the ENTIRE phase.
+
+JSON CONFIG (example fields)
+  {
+    "port": "/dev/ttyACM0",        // or "COM3"
+    "baudrate": 115200,            // default constant in the script
+    "web_host": "0.0.0.0",
+    "web_port": 8000,
+    "logs_dir": "logs",
+    "relax_after_charge_s": 300,
+    "relax_after_discharge_s": 300,
+    "timeout_charge_s": 14400,
+    "timeout_discharge_s": 14400,
+    "batteries": [
+      {
+        "batnum": 0,
+        "charge_current_mA": 1000,
+        "discharge_current_mA": 1000,
+        "soc50_charge_current_mA": 500
+      },
+      { "batnum": 1, ... },
+      { "batnum": 2, ... }
+    ]
+  }
+- soc50_charge_current_mA is per-battery.
+- timeout_charge_s is used for both the main charge and the soc50
+  charge; timeout_discharge_s for the discharge phase.
+
+LOGGING (CSV)
+- Per session, its own directory created at start:
+    logs/run_YYYY-MM-DD_HH-MM-SS/
+        serial.csv
+        capacity.csv
+  On name collision append _1, _2, ...
+  (logs_dir from config; each start <batnum> creates a new run dir;
+  with parallel sessions there may be several run dirs at the same
+  time — one per active session).
+- serial.csv: timestamp;direction;batnum;raw
+  direction ∈ {TX, RX}; raw is written without trailing CR/LF,
+  but with leading ">" if present; batnum is empty for lines
+  without a battery.
+- capacity.csv:
+    timestamp;batnum;kind;charge_current_mA;discharge_current_mA;
+    soc50_charge_current_mA;capacity_mAh;duration_s;note
+  kind ∈ {measure, soc50_charge, error, stopped}
+  note for soc50_charge: current_mA=...;target_mAh=...;stopped=forced|relax
+  note for error: reason=timeout|serial_disconnect|other
+  note for measure: empty or free-form
+- Append mode; header written once per file at creation.
+- ISO-8601 timestamps.
+- Logs are flushed after each row (in case of abrupt exit).
+
+CLI
+- Interactive CLI (stdin), English, brief help.
+- Commands:
+    help             — brief command list (English, no sub-topics)
+    start <batnum>   — start a session for battery N (0, 1, 2)
+    stop <batnum>    — stop session for battery N (setmode N -1)
+    stop all         — stop all active sessions
+    status           — show sessions and controller state
+    quit             — exit
+- Duplicate start -> "bat N already running".
+- Key events mirrored to stdout.
+
+WEB INTERFACE
+- FastAPI + Uvicorn, same process as Serial logic.
+- web_host / web_port from config (default 0.0.0.0:8000).
+- No authentication.
+- One page with:
+    * cards for batteries 0, 1, 2 (always shown; even when idle
+      show the latest BattState from the stream);
+    * each card: current BattState, Voltage (V, 2 dp), Current (A,
+      2 dp), pwm, current integrated capacity during measure/soc50,
+      phase name (charge / relax / discharge / relax / soc50 /
+      idle / error / stopped), session duration (from step 1 to
+      now for active sessions, final duration for closed ones),
+      last measured capacity from capacity.csv;
+    * common block: controller status (uptime if available);
+    * history table: last 200 rows aggregated from capacity.csv files
+      created in the current program run (all logs/run_*/capacity.csv
+      under logs_dir created after this program started), sorted by
+      timestamp desc; show run_.../ directory name;
+    * controls: start <batnum>, stop <batnum>, stop all.
+- Real-time updates via WebSocket.
+- Errors (timeout, disconnect) shown on the affected battery card
+  and as a toast/log line on the page.
+
+ERRORS & TIMEOUTS
+- Fatal for a session (session closes with kind=error):
+    * phase timeout (timeout_charge_s / timeout_discharge_s);
+    * Serial disconnect (affects ALL active sessions at once).
+- Non-fatal:
+    * unparseable line — logged to serial.csv as RX, no action;
+    * unexpected BattState (outside INIT, NONE, CHARGE, PRE_DIS,
+      CHARGE_RELAX, DIS_RELAX) — warning in log, session continues.
+- On phase timeout: setmode N -1, message to CLI + Web + log,
+  session kind=error.
+- On serial disconnect: all active sessions -> kind=error, close all,
+  message to CLI + Web + log.
+- After an error the session closes; the user must start again
+  explicitly.
+- On CHARGE_RELAX arriving before soc50 target is reached: accept
+  as-is, warning (stopped=relax), kind=soc50_charge, session closes.
+- On user stop: kind=stopped, session closes.
+
+RUN PARAMETERS
+- python -m capacity_meter --config config.json
+- On startup: open port, wait for controller readiness ("MCU CLI
+  Ready" / ">" prompt, or a short configurable delay), send logon 1
+  once, start the stream reader.
+- On Ctrl+C / normal exit: stop all active sessions (setmode N -1
+  for each active battery), close the port, flush CSV. logon 0 is
+  NOT sent.
+
+DO NOT
+- Do not use chrgdis.
+- Do not call conn (never — including finally).
+- Do not send logon 0 (never — including finally).
+- Do not handle controller ERR replies.
+- Do not write tests.
+- Do not introduce timeouts beyond timeout_charge_s / timeout_discharge_s.
+- Do not use the setcur reply (bat_num:N, bat_conn:X) as a current
+  source — log it as RX only.
+- Do not implement cycling: one battery = one measurement session
+  (charge -> relax -> discharge -> relax -> soc50).
+- Do not require an explicit conn 1 at the start.
+- Do not integrate capacity during relaxation (CHARGE_RELAX,
+  DIS_RELAX) or in INIT/NONE.
