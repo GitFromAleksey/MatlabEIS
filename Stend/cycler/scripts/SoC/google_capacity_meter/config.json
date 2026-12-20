@@ -1,0 +1,23 @@
+{
+  "port": "COM5",
+  "baudrate": 115200,
+  "batteries": [
+    {
+      "batnum": 0,
+      "charge_current_mA": 1000,
+      "discharge_current_mA": 1000
+    },
+    {
+      "batnum": 1,
+      "charge_current_mA": 1000,
+      "discharge_current_mA": 200
+    },
+    {
+      "batnum": 2,
+      "charge_current_mA": 1000,
+      "discharge_current_mA": 200
+    }
+  ],
+  "csv_tx_rx": "logs/serial.csv",
+  "csv_capacity": "logs/capacity.csv"
+}
