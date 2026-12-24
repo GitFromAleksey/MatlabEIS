@@ -1,7 +1,7 @@
 // Управление системой тестирования аккумуляторов
 
 // библиотека для хранения констант в программной памяти
-#include <stdio.h>
+// #include <stdio.h>
 #include <stdint.h>
 #include <avr/pgmspace.h>
 #include <avr/eeprom.h>
@@ -17,7 +17,7 @@ typedef struct
   uint16_t filtred;
 } adc_signal_t;
 
-FILE serial_stdout;
+// FILE serial_stdout;
 
 bool LoggingOn = true;
 
@@ -29,8 +29,8 @@ battery_t *Batteries[] = { &Battery0, &Battery1, &Battery2 };
 #define BATTERIES_COUNT    sizeof(Batteries)/sizeof(battery_t *)
 
 // CLI CMD Functions
-static void CliStatus(int argc, char *argv[]);
-static void CliBattConnect(int argc, char *argv[]);
+// static void CliStatus(int argc, char *argv[]);
+// static void CliBattConnect(int argc, char *argv[]);
 // static void CliBattChrgDisch(int argc, char *argv[]);
 static void CliBattSetCurrent(int argc, char *argv[]);
 static void CliBattSetStatus(int argc, char *argv[]);
@@ -39,8 +39,8 @@ static void CliBattLogOn(int argc, char *argv[]);
 // static void CliBattSetChemistry(int argc, char *argv[]);
 
 cli_command_t CliCmdTable[] = {
-    {"status", "Get system uptime and state", CliStatus},
-    {"conn", "\tConn bat. Batnum(0-2), Conn(1), DisCon(0)", CliBattConnect},
+    // {"status", "Get system uptime and state", CliStatus},
+    // {"conn", "\tConn bat. Batnum(0-2), Conn(1), DisCon(0)", CliBattConnect},
     // {"chrgdis", "Batnum(0-2), Charge(1), Dis(0) ", CliBattChrgDisch},
     {"setcur", "Batnum(0-2), Cur(0-3000)mA", CliBattSetCurrent},
     {"setmode", "Batnum(0-2), Dis(11), Charge(1), None(-1)", CliBattSetStatus},
@@ -160,11 +160,11 @@ void MeasureVoltage()
 
 void Feedback(battery_t *bat)
 {
-  Serial.print("BattNum:");Serial.print(bat->bat_num);Serial.print(";");
-  Serial.print("Current:");Serial.print(bat->current);Serial.print(";");
-  Serial.print("Voltage:");Serial.print(bat->voltage);Serial.print(";");
-  Serial.print("pwm:");Serial.print(bat->pwm);Serial.print(";");
-  Serial.print("BattState:");Serial.print(BATT_STATE_STR(bat->batt_state));Serial.print(";");
+  Serial.print(F("BattNum:"));Serial.print(bat->bat_num);Serial.print(F(";"));
+  Serial.print(F("Current:"));Serial.print(bat->current);Serial.print(F(";"));
+  Serial.print(F("Voltage:"));Serial.print(bat->voltage);Serial.print(F(";"));
+  Serial.print(F("pwm:"));Serial.print(bat->pwm);Serial.print(F(";"));
+  Serial.print(F("BattState:"));Serial.print(BATT_STATE_STR(bat->batt_state));Serial.print(F(";"));
   Serial.println();
 
   // Serial.print("V_Bat0:");Serial.print(V_Bat0.filtred);Serial.print(";");
@@ -197,10 +197,10 @@ void setup()
 {
   Serial.begin(115200);  // ОТКЛЮЧИТЬ ЕСЛИ НЕ ИСПОЛЬЗУЕТСЯ
   // Настраиваем поток вывода и назначаем его стандартным stdout
-  fdev_setup_stream(&serial_stdout, serial_putchar, NULL, _FDEV_SETUP_WRITE);
-  stdout = &serial_stdout;
+  // fdev_setup_stream(&serial_stdout, serial_putchar, NULL, _FDEV_SETUP_WRITE);
+  // stdout = &serial_stdout;
 
-  Serial.println("Start system init...");
+  Serial.println(F("Start system init..."));
 
   delay(1000);
   InitPorts();
@@ -242,7 +242,7 @@ void setup()
 
   CliInit(CliCmdTable, CLI_COMMANDS_SIZE);
 
-  Serial.println("System init complete.");
+  Serial.println(F("System init complete."));
 }
 
 // БЕСКОНЕЧНЫЙ ЦИКЛ
@@ -285,8 +285,8 @@ void BatteriesInit(battery_t *bat, battery_t *bat1, battery_t *bat2)
   bat->min_lim_voltage = 3.0f;
 
 // параметры циклирования батареи
-  bat->cycle_charge_current     = 3.0f;
-  bat->cycle_discharge_current  = 3.0f;
+  bat->cycle_charge_current     = 2.00f;
+  bat->cycle_discharge_current  = 2.00f;
   bat->cycle_max_voltage        = 4.2f;
   bat->cycle_min_voltage        = 3.2f;
   bat->cycles_before_mesure     = 10; // MeasureCapacityCycles
@@ -315,9 +315,9 @@ void BatteriesInit(battery_t *bat, battery_t *bat1, battery_t *bat2)
   bat2->get_voltage     = GetVoltageBatt2;
   bat2->get_current     = GetCurrentBatt2;
 
-  BatteryChemistryInit(bat, BAT_SODIUM);
-  // BatteryChemistryInit(bat1, BAT_NMC);
-  // BatteryChemistryInit(bat2, BAT_FE);
+  BatteryChemistryInit(bat, BAT_FE);
+  BatteryChemistryInit(bat1, BAT_FE);
+  BatteryChemistryInit(bat2, BAT_FE);
 
   BatteryInfoPrint(bat);
   BatteryInfoPrint(bat1);
@@ -371,7 +371,7 @@ void DischargeRegulator(battery_t *bat)
 {
 // текущие параметры
   float voltage = bat->voltage;
-  float current = bat->current;
+  float current; // = bat->current;
 
   // float max_lim_voltage = bat->max_lim_voltage; // 4.3f
   // float min_lim_voltage = bat->min_lim_voltage; // 3.0f
@@ -387,7 +387,7 @@ void DischargeRegulator(battery_t *bat)
     delta_oe = 1;
   else // снижение тока в конце заряда
   {
-    delta_oe = (voltage - cycle_min_voltage)/(3.25 - cycle_min_voltage); // todo 3.25 заменить на переменную
+    delta_oe = (voltage - cycle_min_voltage)/( (cycle_min_voltage - 0.05f) - cycle_min_voltage); // todo 3.25 заменить на переменную
     if (delta_oe < 0.0f) delta_oe = 0.0f;
     if (delta_oe > 1.0f) delta_oe = 1.0f;
   }
@@ -420,9 +420,9 @@ void BatteryChangeState(battery_t *bat, batt_state_t new_state)
   bat->pwm = 0;
   bat->set_pwm(bat->pwm);
 
-  Serial.print("BattNum:");Serial.print(bat->bat_num);Serial.print(";");
-  Serial.print("ChangeState:");Serial.print(BATT_STATE_STR(bat->batt_state));
-  Serial.print("->");Serial.print(BATT_STATE_STR(new_state));Serial.println(";");
+  Serial.print(F("BattNum:"));Serial.print(bat->bat_num);Serial.print(F(";"));
+  Serial.print(F("ChangeState:"));Serial.print(BATT_STATE_STR(bat->batt_state));
+  Serial.print(F("->"));Serial.print(BATT_STATE_STR(new_state));Serial.println(F(";"));
 
   bat->batt_state = new_state;
 }
@@ -497,13 +497,13 @@ void BatteryRoutine(battery_t *bat)
 }
 // ----------------------------------------------------------------------------
 // Функция-обертка для отправки одного символа в Serial
-int serial_putchar(char c, FILE* f) {
-  if (c == '\n') {
-    Serial.write('\r');  // Добавляем возврат каретки для корректного переноса строк
-  }
-  Serial.write(c);
-  return 0;
-}
+// int serial_putchar(char c, FILE* f) {
+//   if (c == '\n') {
+//     Serial.write('\r');  // Добавляем возврат каретки для корректного переноса строк
+//   }
+//   Serial.write(c);
+//   return 0;
+// }
 // ----------------------------------------------------------------------------
 void Batt0Connect(bool conn_disc) // подключение/отключение батареи к схеме
 {
@@ -576,53 +576,53 @@ float GetCurrentBatt1(void) { return ACS712_GetCurrent(&current_sensor_1, AdcToV
 float GetCurrentBatt2(void) { return ACS712_GetCurrent(&current_sensor_2, AdcToVoltage(I_Bat2.filtred)); }
 // ----------------------------------------------------------------------------
 // ----------------------------------------------------------------------------
-static void CliStatus(int argc, char *argv[])
-{
-  battery_t *bat = NULL;
+// static void CliStatus(int argc, char *argv[])
+// {
+//   battery_t *bat = NULL;
 
-  if(argc == 2)
-  {
-    int bat_num = atoi(argv[1]);
+//   if(argc == 2)
+//   {
+//     int bat_num = atoi(argv[1]);
 
-    if(bat_num == 0)
-      bat = &Battery0;
-    else if(bat_num == 1)
-      bat = &Battery1;
-    else if(bat_num == 2)
-      bat = &Battery2;
-    else
-      return;
-    Feedback(bat);
-  }
-}
+//     if(bat_num == 0)
+//       bat = &Battery0;
+//     else if(bat_num == 1)
+//       bat = &Battery1;
+//     else if(bat_num == 2)
+//       bat = &Battery2;
+//     else
+//       return;
+//     Feedback(bat);
+//   }
+// }
 // ----------------------------------------------------------------------------
-static void CliBattConnect(int argc, char *argv[])
-{
-    // char msg[64];
-    // Пример форматированного вывода (можно подставить HAL_GetTick())
-    // snprintf(msg, sizeof(msg), "System OK. Args count: %d\r\n", argc);
-    // printf(msg);
+// static void CliBattConnect(int argc, char *argv[])
+// {
+//     // char msg[64];
+//     // Пример форматированного вывода (можно подставить HAL_GetTick())
+//     // snprintf(msg, sizeof(msg), "System OK. Args count: %d\r\n", argc);
+//     // printf(msg);
 
-    if(argc == 3)
-    {
-      int bat_num = atoi(argv[1]);
-      int bat_conn = atoi(argv[2]);
-      switch(bat_num)
-      {
-        case 0:
-          Battery0.batt_connect((bat_conn == 0)?(false):(true));
-          printf("bat_num:%d, bat_conn:%d\n", bat_num, bat_conn);
-          break;
-        default:
-          printf("%s: param error\r\n", __func__);
-          break;
-      }
-    }
-    else
-    {
-      printf("%s: param error\r\n", __func__);
-    }
-}
+//     if(argc == 3)
+//     {
+//       int bat_num = atoi(argv[1]);
+//       int bat_conn = atoi(argv[2]);
+//       switch(bat_num)
+//       {
+//         case 0:
+//           Battery0.batt_connect((bat_conn == 0)?(false):(true));
+//           printf("bat_num:%d, bat_conn:%d\n", bat_num, bat_conn);
+//           break;
+//         default:
+//           printf("%s: param error\r\n", __func__);
+//           break;
+//       }
+//     }
+//     else
+//     {
+//       printf("%s: param error\r\n", __func__);
+//     }
+// }
 // ----------------------------------------------------------------------------
 // static void CliBattChrgDisch(int argc, char *argv[])
 // {
@@ -649,33 +649,46 @@ static void CliBattConnect(int argc, char *argv[])
 // ----------------------------------------------------------------------------
 static void CliBattSetCurrent(int argc, char *argv[])
 {
+  battery_t *b_bat = nullptr;
+  int bat_num = -1;
+  int cur = 0;
+  float curf = 0;
+
   if(argc == 3)
   {
-    int bat_num = atoi(argv[1]);
-    int cur = atoi(argv[2]);
-    float curf;
-    switch(bat_num)
+    bat_num = atoi(argv[1]);
+    cur = atoi(argv[2]);
+
+    if( (bat_num >= 0) && (bat_num <= 2) )
     {
-      case 0:
-        if(cur > 4000)
-          cur = 4000;
-        if(cur < 0)
-          cur = 0;
-        curf = cur;
-        curf /= 1000;
-        Battery0.cycle_charge_current = curf;
-        Battery0.cycle_discharge_current = curf;
-        printf("bat_num:%d, bat_conn:", bat_num);
-        Serial.print(curf);Serial.println("mA");
-        break;
-      default:
-        printf("%s: param error\r\n", __func__);
-        break;
+      b_bat = Batteries[bat_num];
+    }
+    else
+    {
+      Serial.print(__func__); Serial.println(F(": param error"));
+      return;
     }
   }
   else
   {
-    printf("%s: param error\r\n", __func__);
+    Serial.print(__func__); Serial.println(F(": param error"));
+    return;
+  }
+
+  if(b_bat != nullptr)
+  {
+    if(cur > 4000)
+      cur = 4000;
+    if(cur < 0)
+      cur = 0;
+    curf = cur;
+    curf /= 1000;
+
+    Batteries[bat_num]->cycle_charge_current    = curf;
+    Batteries[bat_num]->cycle_discharge_current = curf;
+
+    Serial.print(F("bat_num:")); Serial.print(bat_num);
+    Serial.print(F("bat_conn:")); Serial.print(curf);Serial.println(F("mA"));
   }
 }
 // ----------------------------------------------------------------------------
@@ -708,7 +721,7 @@ static void CliBattSetStatus(int argc, char *argv[])
         BatteryChangeState(bat, BATT_STATE_PRE_DISCHARGE);
         break;
       default:
-        printf("%s: param error\r\n", __func__);
+        Serial.print(__func__); Serial.println(F(": param error"));
         break;
     }
   }
@@ -731,29 +744,29 @@ static void CliBattInfo(int argc, char *argv[])
     else
       return;
     
-    Serial.print("batt_state:\t\t"); Serial.print(BATT_STATE_STR(bat->batt_state)); Serial.println(); // batt_state_t
-    Serial.print("bat_type:\t\t"); Serial.print(bat->bat_type); Serial.println(); // battery_type_t
-    Serial.print("bat_num:\t\t"); Serial.print(bat->bat_num); Serial.println(); // uint8_t
+    Serial.print(F("batt_state:\t\t")); Serial.print(BATT_STATE_STR(bat->batt_state)); Serial.println(); // batt_state_t
+    Serial.print(F("bat_type:\t\t")); Serial.print(bat->bat_type); Serial.println(); // battery_type_t
+    Serial.print(F("bat_num:\t\t")); Serial.print(bat->bat_num); Serial.println(); // uint8_t
 
   // текущие параметры
-    Serial.print("voltage:\t\t"); Serial.print(bat->voltage); Serial.println(); // float
-    Serial.print("current:\t\t"); Serial.print(bat->current); Serial.println(); // float
+    Serial.print(F("voltage:\t\t")); Serial.print(bat->voltage); Serial.println(); // float
+    Serial.print(F("current:\t\t")); Serial.print(bat->current); Serial.println(); // float
     // float target_current;
-    Serial.print("pwm:\t\t\t"); Serial.print(bat->pwm); Serial.println(); // int16_t
-    Serial.print("pwm_max:\t\t"); Serial.print(bat->pwm_max); Serial.println(); // int16_t
+    Serial.print(F("pwm:\t\t\t")); Serial.print(bat->pwm); Serial.println(); // int16_t
+    Serial.print(F("pwm_max:\t\t")); Serial.print(bat->pwm_max); Serial.println(); // int16_t
 
-    Serial.print("routine_millis:\t\t"); Serial.print(bat->routine_millis); Serial.println(); //millis_t
-    Serial.print("relax_mesure:\t\t"); Serial.print(bat->relax_mesure); Serial.println(); // seconds_t
+    Serial.print(F("routine_millis:\t\t")); Serial.print(bat->routine_millis); Serial.println(); //millis_t
+    Serial.print(F("relax_mesure:\t\t")); Serial.print(bat->relax_mesure); Serial.println(); // seconds_t
 
-    Serial.print("max_lim_voltage:\t"); Serial.print(bat->max_lim_voltage); Serial.println(); // float
-    Serial.print("min_lim_voltage:\t"); Serial.print(bat->min_lim_voltage); Serial.println(); // float
+    Serial.print(F("max_lim_voltage:\t")); Serial.print(bat->max_lim_voltage); Serial.println(); // float
+    Serial.print(F("min_lim_voltage:\t")); Serial.print(bat->min_lim_voltage); Serial.println(); // float
 
   // параметры циклирования батареи
-    Serial.print("cycle_charge_current:\t"); Serial.print(bat->cycle_charge_current); Serial.println(); // float
-    Serial.print("cycle_discharge_current:"); Serial.print(bat->cycle_discharge_current); Serial.println(); // float
-    Serial.print("cycle_max_voltage:\t"); Serial.print(bat->cycle_max_voltage); Serial.println(); // float
-    Serial.print("cycle_min_voltage:\t"); Serial.print(bat->cycle_min_voltage); Serial.println(); // float
-    Serial.print("cycles_before_mesure:\t"); Serial.print(bat->cycles_before_mesure); Serial.println(); // uint8_t
+    Serial.print(F("cycle_charge_current:\t")); Serial.print(bat->cycle_charge_current); Serial.println(); // float
+    Serial.print(F("cycle_discharge_current:")); Serial.print(bat->cycle_discharge_current); Serial.println(); // float
+    Serial.print(F("cycle_max_voltage:\t")); Serial.print(bat->cycle_max_voltage); Serial.println(); // float
+    Serial.print(F("cycle_min_voltage:\t")); Serial.print(bat->cycle_min_voltage); Serial.println(); // float
+    Serial.print(F("cycles_before_mesure:\t")); Serial.print(bat->cycles_before_mesure); Serial.println(); // uint8_t
   }
 }
 // ----------------------------------------------------------------------------
