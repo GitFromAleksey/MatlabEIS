@@ -335,22 +335,23 @@ void ChargeRegulator(battery_t *bat)
 
 // параметры циклирования батареи
   float cycle_charge_current = bat->cycle_charge_current;
-  // float cycle_max_voltage = bat->cycle_max_voltage;
+  float cycle_max_voltage    = bat->cycle_max_voltage;
 
 // вычисление между текущим и целевым напряжением
   float delta_oe = 1;
 // пересчёт в зарядный ток
-  if(voltage < 4.1)
+  if(voltage < (cycle_max_voltage-0.1))
     delta_oe = 1;
   else // снижение тока в конце заряда
   {
-    // delta_oe = (cycle_max_voltage - voltage)/(cycle_max_voltage - 4.1);
-    // if (delta_oe < 0.0f) delta_oe = 0.0f;
-    // if (delta_oe > 1.0f) delta_oe = 1.0f;
+    delta_oe = (cycle_max_voltage - voltage)/(cycle_max_voltage - (cycle_max_voltage-0.1));
+    if (delta_oe < 0.0f) delta_oe = 0.0f;
+    if (delta_oe > 1.0f) delta_oe = 1.0f;
   }
 
 // уставка тока 
   current = delta_oe * cycle_charge_current;
+  current = (current < 0.10)?(0.10):(current);
 
 // плавная регулировка ШИМ
   if(bat->current < current)
@@ -383,11 +384,11 @@ void DischargeRegulator(battery_t *bat)
 // вычисление между текущим и целевым напряжением
   float delta_oe = 1;
 // пересчёт в зарядный ток
-  if(voltage > 3.25)
+  if(voltage > (cycle_min_voltage + 0.10f) )
     delta_oe = 1;
   else // снижение тока в конце заряда
   {
-    delta_oe = (voltage - cycle_min_voltage)/( (cycle_min_voltage - 0.05f) - cycle_min_voltage); // todo 3.25 заменить на переменную
+    delta_oe = (voltage - cycle_min_voltage)/( (cycle_min_voltage + 0.1f) - cycle_min_voltage); // todo 3.25 заменить на переменную
     if (delta_oe < 0.0f) delta_oe = 0.0f;
     if (delta_oe > 1.0f) delta_oe = 1.0f;
   }
