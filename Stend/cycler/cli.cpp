@@ -1,7 +1,9 @@
+#include "HardwareSerial.h"
 #include "cli.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <Arduino.h>
 
 static char rx_buffer[CLI_MAX_LINE_LEN];
 static uint8_t rx_index = 0;
@@ -20,7 +22,8 @@ void CliInit(cli_command_t *cli_cmd_array, uint16_t array_size)
   cmd_ready    = false;
   CmdArray     = cli_cmd_array;
   CmdArraySize = array_size;
-  printf("\r\nMCU CLI Ready. Type 'help' for commands.\r\n> ");
+  // printf("\r\nMCU CLI Ready. Type 'help' for commands.\r\n> ");
+  Serial.println(F("\r\nMCU CLI Ready. Type 'help' for commands.> "));
 }
 
 // Эту функцию вызываем при получении каждого байта по UART
@@ -39,15 +42,17 @@ void cli_rx_char(char c) {
     else if (c == '\b' || c == 0x7F) { // Обработка Backspace
         if (rx_index > 0) {
             rx_index--;
-            printf("\b \b"); // Стираем символ в терминале
+            // printf("\b \b"); // Стираем символ в терминале
+            Serial.println(F("\b \b")); // Стираем символ в терминале
         }
     } 
     else if (rx_index < (CLI_MAX_LINE_LEN - 1)) {
         // Принимаем только печатные ASCII символы
         if (c >= 32 && c <= 126) {
             rx_buffer[rx_index++] = c;
-//            char echo[2] = {c, '\0'};
+           char echo[2] = {c, '\0'};
 //            printf(echo); // Эхо-ответ пользователю
+            Serial.print(echo);
         }
     }
 }
@@ -55,8 +60,6 @@ void cli_rx_char(char c) {
 // Эту функцию крутим в main() -> while(1)
 void cli_process(void)
 {
-
-
   if (!cmd_ready)
     return;
 
@@ -92,7 +95,8 @@ void cli_process(void)
       }
       else
       {
-        printf("Unknown command. Type 'help'.\r\n");
+        // printf("Unknown command. Type 'help'.\r\n");
+        Serial.println(F("Unknown command. Type 'help'."));
       }
     }
   }
@@ -100,26 +104,34 @@ void cli_process(void)
   // Сброс буфера и приглашение к следующему вводу
   rx_index = 0;
   cmd_ready = false;
-  printf("> ");
+  // printf("> ");
+  Serial.println(F("> "));
 }
 // ================= РЕАЛИЗАЦИЯ КОМАНД =================
 static void cmd_help(int argc, char *argv[])
 {
-  printf("Available commands:\r\n");
+  // printf("Available commands:\r\n");
+  Serial.println();
+  Serial.println(F("Available commands:"));
 
   if( (CmdArray == NULL) || (CmdArraySize == 0) )
   {
-    printf("cli commands array not init.\r\n");
+    // printf("cli commands array not init.\r\n");
+    Serial.println(F("cli commands array not init.\r\n"));
     return;
   }
 
   for(size_t i = 0; i < CmdArraySize; i++)
   {
-    printf("  ");
-    printf(CmdArray[i].name);
-    printf("\t- ");
-    printf(CmdArray[i].help);
-    printf("\r\n");
+    // printf("  ");
+    // printf(CmdArray[i].name);
+    // printf("\t- ");
+    // printf(CmdArray[i].help);
+    // printf("\r\n");
+    Serial.print(F("  "));
+    Serial.print(CmdArray[i].name);
+    Serial.print(F("\t- "));
+    Serial.println(CmdArray[i].help);
   }
 }
 
