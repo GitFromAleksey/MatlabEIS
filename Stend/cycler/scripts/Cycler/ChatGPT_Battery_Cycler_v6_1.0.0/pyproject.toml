@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "battery-cycler"
+version = "1.0.0"
+description = "Three-channel Arduino battery cycler with local Web dashboard"
+requires-python = ">=3.11"
+dependencies = ["pyserial>=3.5,<4", "fastapi>=0.110,<1", "uvicorn[standard]>=0.29,<1"]
+[project.scripts]
+battery-cycler = "battery_cycler.__main__:main"
+[tool.setuptools.packages.find]
+include = ["battery_cycler*"]
+[tool.setuptools.package-data]
+battery_cycler = ["static/*", "static/vendor/*"]

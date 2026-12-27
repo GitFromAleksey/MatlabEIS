@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Battery Cycler</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script defer src="/vendor/chart.umd.js"></script>
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><div class="brand-symbol" aria-hidden="true"><span></span><span></span><span></span></div><div><h1>Battery Cycler</h1><div class="subtle" id="version">v1.0.0</div></div></div>
+    <div class="connection"><span class="status-dot" id="connection-dot"></span><div><strong id="connection-status">Connecting</strong><div id="port-label" class="subtle">Waiting for controller</div></div></div>
+    <div class="top-actions">
+      <button id="start-all" class="button primary admin-only">Start all</button>
+      <button id="stop-all" class="button admin-only">Stop all</button>
+      <button id="estop" class="button danger">Emergency stop</button>
+      <button id="global-settings" class="button admin-only">Settings</button>
+      <button id="logout" class="button small">Sign out</button>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="page-heading"><div><h2>Battery channels</h2><p id="run-label" class="subtle">Current application run</p></div><div class="identity"><span id="ws-status" class="ws-status">Connecting to dashboard…</span><span id="identity"></span></div></div>
+    <div id="alert" class="alert hidden" role="status"></div>
+    <div id="shutdown-tools" class="alert hidden"><strong>Shutdown pending:</strong> Verify every channel is stopped. <button class="button danger admin-only" id="force-exit">Force exit</button></div>
+    <div id="channels" class="channels"></div>
+    <section class="panel serial-panel">
+      <div class="panel-head"><div><h2>Serial log</h2><p class="subtle">Latest 200 lines · current application run</p></div><div class="controls"><label class="sr-only" for="serial-filter">Filter serial log</label><select id="serial-filter"><option value="all">All batteries</option><option value="0">Battery 0</option><option value="1">Battery 1</option><option value="2">Battery 2</option></select><a class="button" href="/api/log/serial.csv" download>Download CSV</a></div></div>
+      <div id="serial-log" class="serial-log" role="log" aria-label="Serial log"><div class="log-empty">Waiting for serial exchange…</div></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><div><h2>Result history</h2><p class="subtle">Latest 200 result rows from this application run</p></div></div>
+      <div class="table-scroll"><table><thead><tr><th>Time</th><th>Session</th><th>Battery</th><th>Cycle</th><th>Result</th><th>Charge mAh</th><th>Discharge mAh</th><th>Charge Wh</th><th>Discharge Wh</th><th>CE %</th><th>EE %</th><th>Elapsed</th><th>Note</th></tr></thead><tbody id="history-body"></tbody></table></div>
+    </section>
+  </main>
+  <template id="channel-template">
+    <article class="channel panel">
+      <div class="channel-top"><div class="channel-name"><span class="battery-icon" aria-hidden="true"></span><div><h3 class="channel-title"></h3><span class="chemistry subtle">Chemistry not reported</span></div></div><div class="status-group"><span class="state-pill"></span><span class="session-pill"></span></div></div>
+      <div class="channel-body">
+        <aside class="channel-info">
+          <div class="channel-error hidden"></div>
+          <div class="telemetry"><div><span>Voltage</span><strong class="voltage">—</strong><small>V</small></div><div><span>Current</span><strong class="current">—</strong><small>A</small></div><div><span>PWM</span><strong class="pwm">—</strong><small class="pwm-max"></small></div></div>
+          <div class="freshness subtle">No measurement yet</div>
+          <dl class="details">
+            <dt>Phase</dt><dd class="phase">Idle</dd>
+            <dt>Cycle</dt><dd class="cycle">—</dd>
+            <dt>Elapsed</dt><dd class="elapsed">00:00:00</dd>
+            <dt>Relaxation left</dt><dd class="relax">—</dd>
+            <dt>Requested current</dt><dd class="setpoint">—</dd>
+          </dl>
+          <div class="current-editor admin-only"><label>Set current (mA)<input class="live-current" type="number" min="0" max="3000" step="1" inputmode="numeric"></label><button class="button apply-current" data-action="current">Apply</button></div>
+          <div class="buttons admin-only"><button class="button primary start" data-action="start">Start</button><button class="button stop" data-action="stop">Stop</button><button class="button retry hidden" data-action="retry">Retry stop</button><button class="button settings" data-action="settings">Settings</button></div>
+          <div class="line"></div>
+          <div class="section-title">Measurement summary</div>
+          <dl class="details metrics"><dt>Last completed phase</dt><dd class="last-phase">—</dd><dt>Session net capacity</dt><dd class="netq">—</dd><dt>Session net energy</dt><dd class="nete">—</dd><dt>Last cycle CE / EE</dt><dd class="last-eff">—</dd><dt>Mean charge</dt><dd class="avg-charge">—</dd><dt>Mean discharge</dt><dd class="avg-discharge">—</dd><dt>Mean CE / EE</dt><dd class="avg-eff">—</dd></dl>
+          <details class="firmware"><summary>Firmware diagnostics</summary><dl class="details thresholds"></dl><button class="button small admin-only" data-action="info">Request info</button></details>
+        </aside>
+        <div class="chart-area">
+          <div class="chart-controls"><label>Session<select class="session-select"></select></label><label>Window<select class="window-select"><option value="300">Last 5 min</option><option value="900">Last 15 min</option><option value="3600">Last 1 h</option><option value="0">Whole session</option></select></label><button class="button small reset-zoom" data-action="reset">Reset zoom</button></div>
+          <div class="chart-legend"><span class="relax-key"></span> Relaxation <span class="boundary-key"></span> Phase / cycle boundary <span class="subtle zoom-hint">Scroll to zoom · drag to pan</span></div>
+          <div class="chart-stack">
+            <div class="chart-card"><div class="chart-title">Voltage <span>V</span></div><div class="canvas-wrap"><canvas class="chart-v" aria-label="Voltage chart"></canvas></div></div>
+            <div class="chart-card"><div class="chart-title">Current <span>A</span></div><div class="canvas-wrap"><canvas class="chart-i" aria-label="Current chart"></canvas></div></div>
+            <div class="chart-card"><div class="chart-title">Energy net <span>Wh</span></div><div class="canvas-wrap"><canvas class="chart-e" aria-label="Net energy chart"></canvas></div></div>
+            <div class="chart-card"><div class="chart-title">Capacity net <span>mAh</span></div><div class="canvas-wrap"><canvas class="chart-q" aria-label="Net capacity chart"></canvas></div></div>
+          </div>
+          <div class="download-row"><a class="button small download-cap" download>Capacity CSV</a><a class="button small download-serial" download>Serial CSV</a><a class="button small download-zip">Session ZIP</a><button class="button small show-results" data-action="results">Cycle results</button><span class="subtle chart-caption"></span></div>
+          <div class="cycle-results hidden"><div class="results-head"><div><h4>Cycle results</h4><p class="initial-result subtle"></p></div><div class="controls"><button class="button small" data-action="latest">Latest</button><button class="button small older-results" data-action="older">Older</button></div></div><div class="table-scroll compact"><table><thead><tr><th>Cycle</th><th>Charge mAh</th><th>Discharge mAh</th><th>Charge Wh</th><th>Discharge Wh</th><th>CE %</th><th>EE %</th></tr></thead><tbody class="cycles-body"></tbody></table></div></div>
+        </div>
+      </div>
+    </article>
+  </template>
+  <dialog id="settings-modal"><form id="settings-form"><div class="modal-head"><h2 id="settings-title">Settings</h2><button type="button" class="button small" id="settings-close" aria-label="Close settings">Close</button></div><p id="settings-note" class="subtle"></p><div id="settings-fields" class="settings-fields"></div><div id="settings-error" class="form-error" role="alert"></div><div class="modal-actions"><button type="button" class="button" id="settings-cancel">Cancel</button><button type="submit" class="button primary" id="settings-save">Save configuration</button></div></form></dialog>
+  <div id="toast" role="status" class="toast hidden"></div>
+</body>
+</html>

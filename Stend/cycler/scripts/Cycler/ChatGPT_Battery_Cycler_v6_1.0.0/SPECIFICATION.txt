@@ -1,0 +1,1690 @@
+BATTERY CYCLER v6 — COMPLETE TECHNICAL SPECIFICATION (ENGLISH)
+Specification version: 6
+Initial application version: 1.0.0
+
+1. ROLE, GOAL AND DELIVERY
+
+Act as an experienced Python developer and embedded systems engineer.
+Design and deliver a complete, runnable Python package that controls three
+independent battery channels (BattNum 0, 1, 2) on an existing Arduino
+controller via a serial port. Use the existing firmware protocol specified
+below. Do not modify the firmware or invent firmware commands.
+
+The application must perform battery cycling, passive relaxation,
+coulometric capacity and energy measurements, coulombic and energy
+efficiency calculations, full serial logging, interactive command-line
+control, and an authenticated, real-time Web interface usable from other
+devices on the local network. All three channels can run simultaneously
+with independent session parameters.
+
+A session ALWAYS begins with one preparatory charge (cycle 0), followed
+by its charge relaxation. It then performs the configured number of
+measurement cycles. Each measurement cycle consists of:
+
+    PRE_DIS -> discharge relaxation -> CHARGE -> charge relaxation
+
+The preparatory charge is measured and saved but excluded from measurement
+cycle statistics and efficiency. The first discharge after the preparatory
+charge IS measurement cycle 1's discharge. Every complete measurement
+cycle, including cycle 1, contributes to the session summary.
+
+Deliver all project files, not pseudocode or a proposed implementation:
+- Python package, entry point and configuration loader.
+- Valid example config.json, pyproject.toml and requirements.txt.
+- FastAPI + Uvicorn Web application, local HTML/CSS/JavaScript and all
+  necessary local client-side chart libraries/plugins.
+- README.md in English covering installation, configuration, commands,
+  running on Windows and Linux, logging, authentication and safety limits.
+- Windows install.bat and run.bat; Linux install.sh and run.sh.
+- VERSION containing 1.0.0; display the version in the Web UI.
+- Python 3.11 or later; use pyserial. Other Python dependencies are
+  unrestricted if documented and declared consistently.
+- Do NOT deliver automated tests, a separate Arduino simulator, firmware
+  changes, an installation requiring a specific IDE, or incomplete stubs.
+
+If working in a filesystem, create the full project there; otherwise
+return the complete file tree and contents. In either case give clear
+setup and launch instructions. Review the completed implementation against
+section 17 before delivery; do not claim hardware testing unless performed.
+
+2. ARCHITECTURE
+
+Suggested package layout (equivalent modular organization is acceptable):
+
+    battery_cycler/
+        __init__.py
+        __main__.py            # entry point, lifecycle, CLI arguments
+        config.py              # validation and atomic JSON persistence
+        transport.py           # serial connection/framing/write scheduling
+        protocol.py            # parsers for actual controller formats
+        controller.py          # commands, response correlation, retries
+        cycler.py              # per-channel session state machine
+        state.py               # shared state and bounded point buffers
+        dispatcher.py          # single serial reader and dispatch
+        logger.py              # application, raw serial, result, point logs
+        auth.py                # authentication, sessions and roles
+        web.py                 # FastAPI, Uvicorn, REST, WebSocket
+        cli.py                 # interactive English CLI
+        static/
+            index.html
+            login.html
+            styles.css
+            app.js
+            vendor/            # local Chart.js and required plugins/assets
+    config.json
+    requirements.txt
+    pyproject.toml
+    README.md
+    VERSION
+    install.bat
+    run.bat
+    install.sh
+    run.sh
+
+Web UI, serial logic and CLI run in ONE process and share one controller
+instance, one session manager and synchronized in-memory state. Do not
+start multiple Uvicorn workers or a hardware-owning development reloader.
+Only one application's process may own the configured serial port.
+Use a single serial reader/dispatcher per open connection, a synchronized
+writer, one global info-dump transaction at a time, and independent
+channel session workers or equivalent asynchronous tasks. There must be
+no competing reads from CLI, Web, command methods or cyclers.
+
+Use locks/conditions or equivalent thread-safe mechanisms for shared state,
+command responses, session ownership, integration, and file operations.
+The design must allow streaming, Web updates and operations for other
+channels while one channel waits for a command acknowledgement or
+relaxation. Do not hold shared state locks while waiting on I/O, sleeping,
+or broadcasting to Web clients. Protect transitions, duplicate operations,
+finalization and file appends from races. See sections 5–8 and 13.
+
+3. FIRMWARE PROTOCOL — EXACT WIRE FORMATS
+
+3.1 Commands
+
+Only use these commands (ASCII, one terminating LF '\n'):
+
+    setmode <batnum> <-1|1|11>
+        -1 = no mode / stop
+         1 = charge
+        11 = discharge
+    setcur <batnum> <mA>
+        Integer 0..3000 inclusive; sets both cycle charge and cycle
+        discharge current simultaneously.
+    setchem <batnum> <chem>
+        0 = LION; 1 = SOD; 2 = NMC; 3 = TI; 4 = FER
+    logon 1
+        Enable continuous stream.
+    info <batnum>
+        Request diagnostic information dump.
+
+The controller accepts CR OR LF as a command terminator
+(c == '\r' || c == '\n'); use LF alone for TX, not CRLF.
+No need to wait for the '>' prompt before issuing any command. Serialize
+all writes globally and leave at least 100 ms between ANY two commands,
+even on different channels. Actual replies have been observed after
+approximately 0.2–0.4 s; do not use that observation as an acknowledgement.
+
+Do not send chrgdis, conn, or status (unavailable/removed in firmware).
+Do not send logon 0, including in finally, on disconnect, or on shutdown.
+Send logon 1 once per successfully opened and initialized serial
+connection, including every reconnect. Never send it repeatedly during
+normal operation of a connection. CLI 'status' is a local command, not
+a firmware command.
+
+3.2 Echo, prompt and line framing
+
+The controller echoes commands. Examples (the notation <CR> denotes a
+carriage return; it is not literal transmitted text):
+
+    help<CR>
+    info 0<CR>
+    setmode 0 1BattNum:0;ChangeState:INIT->CHARGE;<CR>
+    logon 1> <CR>
+
+The '>' prompt may be before or after a command, on its own line, or at
+the beginning of a stream line. Examples:
+
+    >
+    > BattNum:0;Current:0.99;Voltage:3.49;pwm:29;BattState:CHARGE;
+
+Read bytes continuously and recognize CR, LF and CRLF line boundaries.
+Handle fragmented records, multiple lines in a read, bare prompt tokens,
+and concatenated echo/reply signatures. Preserve the actual contents of
+each RX line excluding its terminating CR/LF for full raw logging; do not
+remove echo prefixes, leading '>' characters or whitespace from the raw
+field. Avoid manufacturing duplicate empty records from CRLF.
+
+For parsing only, strip leading prompt/whitespace and search for known
+reply signatures inside the line, ignoring any preceding command echo.
+Pure command echoes and prompt-only lines are not acknowledgements or
+measurements. Keep them in the raw log, but otherwise ignore them (a bare
+prompt may signal startup readiness). Unknown/unparseable lines, including
+unspecified firmware ERR text, are logged verbatim and cannot satisfy an
+acknowledgement; do not invent a firmware error-reply grammar.
+
+3.3 Continuous data stream
+
+With logon 1, approximately one record per second per battery; channels
+interleave. Example:
+
+    BattNum:0;Current:0.99;Voltage:3.49;pwm:29;BattState:CHARGE;
+
+Field delimiter: semicolon.
+- BattNum: integer 0..2.
+- Current: measured amperes, positive for charge and negative for discharge.
+- Voltage: measured volts.
+- pwm: integer; current firmware pwm_max is 100 (not 1000).
+- BattState: controller state string.
+
+Recognize 'BattNum:' within a line with semicolon-delimited fields.
+Validate identity and numeric types, and reject non-finite numeric
+measurements. Do not treat a partially parsed record as valid telemetry.
+A complete record with an unknown BattState may update raw measured
+values and freshness, but must warn, must not integrate, and must not
+confirm start/stop/completion; do not end a phase solely for this reason.
+
+3.4 State change notifications
+
+    BattNum:0;ChangeState:CHARGE->CHARGE_RELAX;
+
+Parse source and target state and route by BattNum. Handle leading echoes.
+These are state events, not current measurements.
+
+3.5 setcur acknowledgement (current firmware)
+
+    bat_num:0; bat_current:1.20A
+
+The fields are lowercase, separated by a semicolon, with a suffix A.
+Parse bat_num and the numeric current in amperes. Match the battery and
+the pending setcur transaction. The reply acknowledges that the
+controller handled the command; DO NOT require the reported current to
+equal the requested current or apply a 5 mA tolerance. Firmware may
+regulate it. Do not use the acknowledged value as a measured current,
+for energy/capacity integration or as a substitute for stream telemetry.
+
+3.6 Multi-line info dump (setchem and info)
+
+The controller returns the following format (spacing/tabs may vary):
+
+    ------------------------------------------------------------------------
+    {batt_state:          INIT,
+    bat_type:             FER,
+    bat_num:              0,
+    voltage:              3.36,
+    current:              0.05,
+    pwm:                  0,
+    pwm_max:              100,
+    routine_millis:       131860,
+    relax_mesure:         0,
+    max_lim_voltage:      2.90,
+    min_lim_voltage:      1.10,
+    cycle_charge_current: 2.00,
+    cycle_discharge_current: 2.00,
+    cycle_max_voltage:    3.65,
+    cycle_min_voltage:    2.50,
+    cycles_before_mesure: 10}
+    ------------------------------------------------------------------------
+    >
+
+Collect the brace-delimited dump from '{' through '}'. The opening brace
+may follow an echo; closing brace may be at the end of the last field.
+Strip structural braces/trailing commas, split at the first colon of
+each field, and trim tabs and whitespace. Fields in a dump are delimited
+by comma/newline. Parse bat_num, batt_state, bat_type, voltage, current,
+pwm, pwm_max, max_lim_voltage, min_lim_voltage, cycle_max_voltage,
+cycle_min_voltage, cycle_charge_current, cycle_discharge_current; retain
+additional fields when useful for diagnostics. Both cycle_*_current
+fields use amperes (2.00 = 2000 mA). Do not use info dump current or
+voltage to integrate.
+
+Only ONE brace-delimited info transaction (setchem or info) may be
+outstanding globally. While its lines are being collected, the reader
+MUST still recognize, parse, raw-log, and dispatch continuous telemetry,
+state notifications and setcur acknowledgements normally, including
+those from other batteries. Do not append these unrelated lines or pure
+echo/prompt lines to the dump. A completed dump must be delivered only
+to the matching pending request; verify bat_num and, on setchem,
+bat_type. A mismatch cannot acknowledge a different battery's request.
+Reset/discard partial dump parsing after timeout or connection loss.
+Unsolicited dumps may be raw-logged/kept as diagnostics but must not
+confirm session commands.
+
+The controller may emit an old-style multi-line startup dump without
+braces and several telemetry records before our first command. Log them;
+do not interpret the old-style dump as a command acknowledgement and do
+not start a session, integrate or infer successful startup stopping from
+pre-command samples. Valid telemetry may update the display.
+
+3.7 Chemistry and firmware voltage limits
+
+Config stores one chemistry per channel as LION, SOD, NMC, TI or FER;
+default LION. Map to the setchem IDs in section 3.1.
+
+The firmware is the sole authority for charge/discharge regulation and
+voltage limits. Do not hard-code or validate against voltage tables,
+including apparently inconsistent FER values in the observed dump above.
+Do not implement Python-side voltage cutoff or select limits based on
+chemistry. Display the threshold fields only as diagnostic information
+reported by the firmware (or N/A when not reported); they are never inputs
+to application logic. Do not silently substitute corrected values.
+Keep the latest successful matched info dump per channel for displayed
+chemistry, firmware-reported thresholds, pwm_max and diagnostics. Actual
+live current, voltage, PWM and controller state come from the stream and
+state events, not stale info snapshots.
+
+4. CONTROLLER STATES AND EVENT INTERPRETATION
+
+The observed controller state enum is EXACTLY:
+
+    INIT          idle/waiting
+    NONE          transient while changing mode or stopping
+    CHARGE        active charge
+    CHARGE_RELAX  natural completion of charge, then idle
+    PRE_DIS       active discharge, including current ramp-up (~5–10 s)
+    DIS_RELAX     natural completion of discharge, then idle
+
+There is no DISCHARGE firmware state. Discharge integration occurs
+exclusively in PRE_DIS. Do not treat slow ramp-up in PRE_DIS or small tail
+current as an error just for that reason.
+
+Firmware stop sequence after setmode N -1:
+
+    <previous state> -> NONE
+    NONE -> INIT
+
+The second notification, NONE->INIT, confirms a stop. A fresh valid
+stream record with BattState=INIT after this stop request is an equally
+valid fallback confirmation, even when the notification was lost.
+NONE alone and pure command echo are NOT stop confirmations.
+
+For start of a charge or discharge phase, first look for a notification
+whose target is respectively CHARGE or PRE_DIS. A fresh telemetry
+record with that exact state is an accepted fallback.
+
+Natural completion of the current charge phase: target CHARGE_RELAX.
+Natural completion of the current discharge phase: target DIS_RELAX.
+Use the ChangeState notification primarily, and a valid telemetry record
+with the matching RELAX state as fallback. Process each completed phase
+at most once even when both arrive or are repeated. The phase must
+already have been started/confirmed and the transition must belong to it;
+use command/phase/session generations and ordered events so stale
+notifications, earlier phases, stopped sessions and pre-command telemetry
+cannot complete a new phase.
+
+Do not treat ordinary command-caused changes (INIT->CHARGE,
+CHARGE_RELAX->PRE_DIS, DIS_RELAX->CHARGE, <active>->NONE, NONE->INIT)
+as natural completion. When cancellation/stopping starts, suppress
+phase completion for subsequent stop-caused events. An already finalized
+phase stays finalized.
+
+Unknown states: warn and log, do not integrate or end a phase solely on
+an unknown state. A known unexpected active mode, or active mode
+observed during a relaxation with no new phase request, is an emergency
+condition for that channel: stop and close it with kind=error.
+Unexpected INIT/NONE during a passive relaxation are tolerated as idle/
+transient; preserve remaining passive wait. During an active phase,
+unexpected INIT/NONE are not natural completion; pause integration
+across the non-active interval and retain the whole-phase timeout rather
+than report a completed phase. No automatic attempt to restart an
+interrupted active phase merely because an idle state is observed.
+
+5. COMMAND EXECUTION, ACKNOWLEDGEMENTS AND CONCURRENCY
+
+All commands are issued through the controller layer using the same
+serialized writer. Enforce the global 100 ms minimum command interval
+from the actual transmission, not from enqueue time. Acknowledgement
+waits must not hold the global write lock. Register a pending request
+and its expected battery/state/reply BEFORE transmitting the command,
+then start its response timer at transmission. A notification/record
+that arrives immediately must not be missed.
+
+Use monotonic time for intervals, timeouts, retries and integration.
+Use wall-clock timestamps for logs and display.
+
+Command policy (seconds are measured from transmission; stop retries
+are four total sends, not four retries):
+
+    Command                   Wait per send   Maximum sends   Confirmation
+    setchem N id              2 s             1               matching dump
+    info N                    2 s             1               matching dump
+    setcur N mA               2 s             3               matching reply
+    setmode N 1 or 11         2 s             3               matching active state
+    setmode N -1              2 s             4               NONE->INIT or INIT stream
+    logon 1                   none            1/connection    stream begins
+
+An unanswered command can be repeated after the response interval
+expires, subject to the 100 ms global spacing. There is no extra delay
+requirement beyond that spacing and the 2 s acknowledgement interval.
+Do not retry a command after its valid confirmation. Never send a
+setmode for a new active phase until setcur has been confirmed.
+
+Serialize command transactions for a given battery; an info/setchem
+dump also requires the global dump lock. Other batteries may issue
+commands and continue cycling while a transaction is waiting. A second
+setcur for the same battery must not compete with the previous setcur.
+Neither a pure echo, a setcur reply for another battery, a dump for
+another battery, a malformed reply, nor an old state event counts.
+No sequence IDs are present in this firmware: use serialized pending
+transactions, connection/session generations, reception order, battery
+identity, and expected response type/state. Late replies to expired
+requests must not be intentionally carried over as successful replies
+for other commands. Do not promise perfect correlation if a late
+same-type, same-battery reply is indistinguishable on the wire.
+
+Stop/emergency requests have priority over normal operations. On a
+stop/cancel request, atomically prevent further normal phase commands or
+setcur changes for that channel, invalidate its pending normal work,
+wake interruptible waits and issue the stop as soon as the serial
+write spacing permits. Do not wait for a long relaxation or the end of
+the phase; do not allow a queued start or retry to reactivate the
+channel after stop. A global emergency targets all three channels,
+including channels with no Python session. Issue the initial stop
+requests to all target channels without waiting two seconds per
+channel before stopping the next; track per-channel retries independently.
+
+Command consequences:
+- Session-start setchem: timeout -> kind=error,
+  note reason=chemistry_timeout. Mismatching bat_type -> kind=error,
+  reason=chemistry_mismatch, expected and got values in note. A wrong or
+  missing bat_num cannot confirm; if no matching valid dump arrives,
+  end with a chemistry reply error (or timeout). No charge/discharge
+  command may follow a failed chemistry check.
+- Startup/reconnect setchem: mismatch, invalid/missing identity or
+  timeout -> warning only for that already stopped channel. A subsequent
+  session must still perform and pass its own setchem check.
+- Diagnostic info failure: warning/report to requester; does not by
+  itself stop an existing session.
+- setcur failure after three attempts: never send a pending active
+  setmode; error reason=current_ack_timeout and stop the affected
+  channel. This also applies to a failed live current change.
+- Active setmode not confirmed after three attempts: error
+  reason=phase_start_timeout and stop the affected channel.
+- Stop not confirmed after four total transmissions: mark channel
+  STOP_UNCONFIRMED and record/announce a stop_unconfirmed error; new
+  sessions on that channel are blocked. Other safely initialized
+  channels remain usable. A fresh explicit Retry Stop operation with
+  confirmed INIT, or a reconnect initialization with confirmed INIT,
+  is required to clear the block.
+- A disconnected transport cannot confirm a stop. Report uncertainty,
+  not success; reconnect logic handles subsequent stopping.
+- Except for the explicit command waits, configured phase timeouts,
+  readiness wait and link-staleness/reconnect handling defined here, do
+  not add arbitrary experiment timeouts.
+
+6. APPLICATION LIFECYCLE, LINK RECOVERY AND STOPPING
+
+6.1 Important hardware limitation
+
+The Arduino continues charging/discharging autonomously when the USB
+connection is lost or Python terminates unexpectedly. Closing the port
+DOES NOT stop the hardware. This application does not implement a firmware
+watchdog, change the firmware, or guarantee hardware safety. Document
+that a software Emergency Stop requires working serial communication.
+Never display an unconfirmed channel as safely stopped. For actual
+operation, the operator remains responsible for confirming safe hardware
+state and appropriate battery-specific settings.
+
+6.2 Startup order (also defines connection initialization)
+
+1. Parse/validate config.json. Create a unique application log directory,
+   raw serial.csv, app.log, and a sanitized config snapshot BEFORE issuing
+   commands. Validate Web authentication and all configuration.
+2. Start the FastAPI/Uvicorn server in a background thread FIRST. Verify
+   it has bound its port successfully; if the port is occupied or Web
+   startup fails, fail clearly without opening/operating the Arduino.
+   The Web UI is available early with global Connecting/Initializing
+   status and disabled Start controls.
+3. Open the configured serial port at configured baudrate. Start the
+   single reader IMMEDIATELY (before sending the first command). Capture
+   startup traffic. Detect readiness using "MCU CLI Ready" or the '>'
+   prompt, or proceed after a short configurable readiness delay.
+   If the initial port open fails, leave Web available, report
+   DISCONNECTED, make the CLI available (unless --no-cli), and enter the
+   same automatic reconnect loop in section 6.4. No session can start.
+4. Send logon 1 exactly once for this connection. Enable stream monitoring.
+5. Issue setmode N -1 for ALL three channels, regardless of remembered/
+   reported state; require fresh stop confirmation (section 5).
+   Failed channels are STOP_UNCONFIRMED. Continue initialization of the
+   other confirmed channels; never issue setchem or an active command
+   to an unconfirmed channel during initialization.
+6. For each confirmed channel, sequentially send setchem N <configured
+   chemistry ID> and await its matching info dump. A chemistry timeout
+   or mismatch during initialization is warning-only (no session yet).
+   This is the one initialization exception to applying changed battery
+   chemistry only when a new session starts. The stream dispatcher is
+   already running. Store valid diagnostics; command info only when
+   diagnostics are explicitly needed, not as a polling requirement.
+7. Mark confirmed, initialized channels available for manual Start.
+   If some channels failed, global state is degraded, but the confirmed
+   channels can operate. Start the interactive stdin CLI if it has not
+   already started, unless --no-cli. Never start multiple stdin loops.
+   Print and display serial port and baudrate, e.g.
+       port: /dev/ttyACM0 @ 115200 (ready)
+   A degraded/connecting/disconnected status must not use a misleading
+   unconditional "(ready)" indication.
+
+No session auto-starts. Opening the port, startup telemetry and config
+values are never a request to start a battery.
+
+6.3 Loss of data and physical disconnect
+
+- A serial read/write exception, detected closure or equivalent permanent
+  port error is a global connection failure. All active/starting/
+  relaxing/stopping sessions must be closed with kind=error
+  (reason=serial_disconnect, with stop confirmation uncertainty where
+  relevant). Keep already finalized phase/cycle results and write a
+  session_summary when at least one full measurement cycle exists.
+- Maintain per-channel last valid stream reception timestamps, storing
+  a baseline at logon 1 for channels that have never supplied a record.
+  Show STALE DATA and time of last sample for a channel after 10 s
+  without valid telemetry. Info dumps, prompts and state notifications
+  do not reset this timer.
+- When data from only one or two channels are stale, do NOT stop or
+  reconnect solely because of that. Other sessions continue normally.
+  Preserve normal phase deadlines; integrate the full valid interval
+  after data resume if both endpoints belong to the same uninterrupted
+  active phase, as specified in section 9.
+- When ALL THREE channels have had no valid telemetry for 10 s, consider
+  the link failed, not merely an individual channel stale. Disable Start,
+  cancel normal queued commands, terminate affected sessions as errors
+  (reason=stream_timeout), and if transmission is still possible try
+  to stop all three using the confirmed-stop policy before closing the
+  connection. If the link cannot be used, mark stopping unconfirmed.
+  Do not repeat this recovery action for every missing sample.
+- On a physical disconnect, do not claim a stop or try writing to a
+  known closed port. Mark affected hardware state unknown/unconfirmed
+  until reconnection. Invalidate previous connection pending requests
+  and parser buffers and close/release the old reader and port.
+
+6.4 Automatic reconnection
+
+Keep Web UI, application log, CLI, current-run history and session files
+available during loss of Serial. Display global DISCONNECTED /
+RECONNECTING with an alert that the Arduino may still be active.
+Retry the SAME configured port every 5 s by default, indefinitely,
+until a connection succeeds or shutdown is requested. The interval is
+configurable. Do not scan by VID/PID, serial number or automatically
+select another COM/tty device.
+
+For every successfully reopened connection repeat steps 3–7 of section
+6.2 (including one logon 1 and confirmed stopping ALL channels before
+any new session can start). Do not restart the Web server or CLI on
+reconnect. Use the process's applied global serial settings and the
+latest saved per-battery default configuration for re-initialization.
+If a channel still cannot be confirmed stopped, leave that channel
+blocked and allow others that are ready. Never resume or silently
+replace an interrupted session. Users must explicitly Start again;
+new sessions have new IDs/files and zeroed net counters.
+
+6.5 User stop, Emergency Stop, Retry Stop
+
+- Stop N: stop only the requested active session, even during starting,
+  command waits, active measurement or relaxation. Do not affect other
+  batteries.
+- Stop All: stop all active/starting/stopping sessions (normal user stop).
+- Emergency Stop (CLI estop, prominent Web control): cancel normal
+  work and stop all THREE hardware channels, including idle channels
+  with no Python session. It creates NO persistent global emergency
+  latch and needs NO reset estop command. A channel can start again once
+  its stop is confirmed and normal readiness checks pass. Prevent new
+  starts while the global emergency stop operation itself is in progress.
+- Retry Stop N: available for STOP_UNCONFIRMED channels even when their
+  old session is closed; perform a new full confirmed-stop transaction.
+  A valid post-command INIT confirmation restores readiness provided
+  the connection is otherwise initialized.
+- User Stop/Emergency Stop with confirmed stop -> kind=stopped for an
+  active session (reason=user_stop or emergency_stop). A failed stop
+  -> kind=error (reason=stop_unconfirmed, retaining the triggering
+  reason if relevant). No session row is fabricated for an idle channel
+  that had no session; record its stop outcome in application/serial log
+  and UI. See section 10 for ordering and exactly-once finalization.
+
+6.6 Startup and shutdown failure handling
+
+On quit, Ctrl+C or normal process shutdown, disable starts, cancel
+normal operations, and perform a best-effort confirmed stop for all
+three channels (including any unconfirmed channel). Keep the reader
+alive for acknowledgements while transport is usable. Close session
+files after final results, flush/close application logs, close serial
+and stop Web server. Never send logon 0.
+
+If any stop cannot be confirmed, warn clearly in CLI/Web/log that
+hardware may continue operating. Give the user a choice to Retry Stop
+or explicitly Force Exit; do not silently claim successful stopping or
+force termination automatically. In --no-cli mode expose equivalent
+confirmation/retry controls in the authenticated Web UI for a pending
+shutdown (not a general restart feature). A force-exit confirmation
+must explicitly acknowledge the warning. A force exit must still flush
+available logs and close files/port when possible. A hard process kill,
+OS failure or power failure may bypass cleanup entirely.
+
+7. CONFIGURATION AND LIVE CHANGES
+
+7.1 Complete valid JSON example (no comments or trailing commas)
+
+{
+  "port": "/dev/ttyACM0",
+  "baudrate": 115200,
+  "serial_ready_delay_s": 2,
+  "reconnect_interval_s": 5,
+  "web_host": "0.0.0.0",
+  "web_port": 8000,
+  "logs_dir": "logs",
+  "auth": {
+    "session_hours": 24,
+    "users": [
+      {
+        "username": "admin",
+        "password": "CHANGE_ME_ADMIN",
+        "role": "admin"
+      },
+      {
+        "username": "viewer",
+        "password": "CHANGE_ME_VIEWER",
+        "role": "viewer"
+      }
+    ]
+  },
+  "batteries": [
+    {
+      "batnum": 0,
+      "chemistry": "LION",
+      "normal_current_mA": 1000,
+      "num_cycles": 10,
+      "relax_after_charge_s": 300,
+      "relax_after_discharge_s": 300,
+      "timeout_charge_s": 14400,
+      "timeout_discharge_s": 14400
+    },
+    {
+      "batnum": 1,
+      "chemistry": "FER",
+      "normal_current_mA": 1000,
+      "num_cycles": 10,
+      "relax_after_charge_s": 300,
+      "relax_after_discharge_s": 300,
+      "timeout_charge_s": 14400,
+      "timeout_discharge_s": 14400
+    },
+    {
+      "batnum": 2,
+      "chemistry": "NMC",
+      "normal_current_mA": 1000,
+      "num_cycles": 10,
+      "relax_after_charge_s": 300,
+      "relax_after_discharge_s": 300,
+      "timeout_charge_s": 14400,
+      "timeout_discharge_s": 14400
+    }
+  ]
+}
+
+For Windows, edit port to the actual COM name, e.g. "COM5".
+The example values illustrate structure, not a recommendation for any
+particular physical battery. The operator must choose appropriate
+chemistry/current/phase limits for the connected hardware.
+
+7.2 Validation and defaults
+
+- Exactly three unique battery entries with batnum 0, 1, 2.
+- Missing chemistry defaults to LION; otherwise enforce the exact enum.
+- normal_current_mA: integer 0..3000 inclusive; ZERO IS VALID.
+- num_cycles: nonnegative integer. 0 means continuous cycling with no
+  configured cycle count limit, until manual stop or error. Preparatory
+  charge occurs exactly once per session, including infinite sessions.
+- Per-channel relaxation seconds: finite nonnegative numbers (0 allowed).
+  Per-channel phase timeout seconds: finite positive numbers.
+- baudrate from JSON; default 115200 (not a fixed script constant).
+  Serial read timeout is an internal short finite constant allowing
+  interruptible shutdown, not the phase/acknowledgement timeout.
+- port nonempty; web_port valid integer port; logs_dir nonempty; use
+  finite valid global delay/interval values (readiness delay nonnegative,
+  reconnect interval positive). Path failures must be explicit errors.
+- Defaults: web_host 0.0.0.0, web_port 8000, logs_dir logs;
+  serial_ready_delay_s 2, reconnect_interval_s 5. Per-channel relaxation
+  defaults 300 s each and phase timeout defaults 14400 s each if omitted.
+  Require the battery IDs, currents and cycle counts to be specified.
+- Validate auth configuration according to section 12; no bypass.
+- Do not use removed control_current_mA, control_every_n, control_first
+  or control_after_N fields or any control measurements.
+
+7.3 Configuration editing via Web UI
+
+Admin can edit each battery's chemistry, normal current, cycle count,
+charge/discharge relaxation durations and charge/discharge timeouts.
+Admin can also edit globally: port, baudrate, web_host, web_port,
+logs_dir, reconnect_interval_s, serial_ready_delay_s. Provide a serial
+port list via serial.tools.list_ports and allow manual entry. Port scan
+lists candidates only; never use it to automatically replace the
+configured port. Passwords are NOT editable through Web.
+
+Validate all changes server-side; persist valid values to config.json.
+Use a synchronized configuration writer, create/update config.json.bak
+with the prior valid contents before replacement, write a temporary
+file in the same directory, flush and atomically replace config.json.
+Do not truncate the active config on failure, race concurrent saves,
+or report persistence success when writing failed. Restrict local
+file access to the application/operator as practical; config.json and
+its backup contain plaintext credentials. Never serve either over HTTP.
+
+Applied behavior:
+- At session start take a stable copy of all battery parameters.
+- Chemistry, cycle count (including finite/infinite setting), relaxation
+  durations and phase timeouts edited during a session are saved as
+  defaults for the NEXT session only. They must not alter an in-progress
+  experiment. Saving chemistry for an idle channel also does not send
+  setchem immediately; it is applied at next session start (or normal
+  process/connection initialization as described above).
+- Current is the ONLY battery session parameter editable live.
+  When a session exists, including starting and relaxation, a submitted
+  current change is applied immediately by confirmed setcur N <mA>.
+  Do not wait until the next active phase or end of relaxation.
+  After acknowledgement update the session's current setpoint and
+  persist that value to config.json. Use it for every future setcur
+  before subsequent phases. If no session is active, save current as
+  the next session default without issuing an unnecessary command.
+- No pause, counter reset, phase change, new session or timer reset
+  accompanies a live current change. A current change to 0 mA is valid
+  and does not pause a phase deadline. The only exception to passive
+  relaxation's no-normal-command rule is a user-requested live current
+  change (and diagnostics/safety operations); it must not activate a mode.
+- Coordinate live updates and phase start via the per-battery command
+  scheduler. A phase must not use a stale setpoint after a newer
+  confirmed change. Do not send live setcur during shutdown or after
+  session cancellation. Surface failed setcur promptly; stop/error
+  the active session after three unsuccessful attempts and keep the
+  previous saved current if the new value was unconfirmed. If a hardware
+  change succeeded but config persistence failed, expose the actual
+  acknowledged session setpoint and the persistence error; do not claim
+  it was saved and allow the operator to retry persisting it.
+- Global changes are saved but require a manual application restart
+  (including port, baudrate, Web bind address/port, logs_dir and
+  reconnect/readiness settings). Reconnect during this process keeps
+  the applied global settings; distinguish applied vs saved values in
+  the UI. No Restart Application button or remote automatic restart.
+
+Record the initial session configuration in a sanitized session snapshot.
+It is immutable historical metadata; subsequent current changes are
+traceable in raw serial.csv and actual measurements. Sanitize all snapshots
+and Web configuration responses: omit plaintext passwords, session
+tokens and other auth secrets.
+
+8. SESSION STATE MACHINE AND CYCLING ALGORITHM
+
+8.1 State and ownership
+
+A session belongs to one battery, has a unique ID, directory, creation
+time, immutable starting configuration and a mutable confirmed current
+setpoint as the sole live parameter. Keep firmware BattState separate
+from application session status and phase. Track at least:
+- Connection status (connecting/initializing/ready/degraded/
+  disconnected/reconnecting/shutting down).
+- Per-channel availability (ready, initializing, stopping,
+  STOP_UNCONFIRMED, unavailable); fresh/stale telemetry and last sample.
+- Session status (idle, starting, running, stopping, completed,
+  stopped, error).
+- Phase (initial_charge, charge, discharge, charge_relax,
+  discharge_relax, idle); cycle index, count of completed measurement
+  cycles; phase start/deadline, relaxation remaining, session elapsed.
+- Phase integration accumulator and preceding active sample, session
+  net counters, completed results, buffer and file IDs.
+
+Start N is permitted only when the link is initialized, the channel is
+ready, not unconfirmed, and not already owned by another session or
+stop operation. Require prior confirmed initialization/stop. Check that the latest
+known controller state is idle (INIT, or an expected idle RELAX state
+with no unresolved stop); if a later record/event indicates unexpected
+active mode, require confirmed stopping before new Start. Do not treat
+an idle-looking stale record received before the stop as confirmation.
+Duplicate Start returns "bat N already running" via CLI and Web, with
+no second worker, session directory or counter reset. A Start All
+operation submits ordinary independent starts for eligible channels
+and reports each result; it does not restart already running channels,
+bypass safety gates or require all three to succeed.
+
+At the beginning of each new accepted session create its directory,
+initialize result and measurement files, take a configuration snapshot
+and timeline start, reset both session net counters to 0 and clear the
+phase integrator. Log session start. Send setchem N <chemistry ID> and
+check the response before beginning the first active phase. The
+session-start time includes preparation, command waits, active phases,
+relaxations and final confirmed-stop procedure.
+
+8.2 Mandatory preparatory charge (cycle 0)
+
+Run one initial charge using the common active-phase procedure:
+  a) setcur N current_setpoint_mA; require confirmation.
+  b) setmode N 1; require confirmation of CHARGE.
+  c) Measure Q and E exclusively during CHARGE.
+  d) Detect natural CHARGE_RELAX completion within timeout_charge_s.
+  e) Immediately commit one capacity.csv record:
+         cycle=0, kind=initial_charge,
+         charge capacity and energy and actual mean charge current filled.
+     This measurement is visible in history/graphs but excluded from
+     all measurement-cycle means and efficiency calculations.
+  f) Passively wait relax_after_charge_s.
+
+Do not perform a separate uncounted preparatory discharge. The very
+next discharge is the first measurement phase of measurement cycle 1.
+
+8.3 Measurement cycle k (k = 1..num_cycles, or unbounded for num_cycles=0)
+
+For each cycle, in this EXACT order:
+
+  1. DISCHARGE:
+       setcur N current_setpoint_mA and verify acknowledgement;
+       setmode N 11 and verify PRE_DIS start;
+       integrate Q_discharge and E_discharge during PRE_DIS;
+       wait for natural DIS_RELAX completion within timeout_discharge_s.
+       Immediately write cycle=k, kind=cycle_discharge with the measured
+       discharge fields, BEFORE any relaxation.
+  2. DISCHARGE RELAXATION:
+       wait relax_after_discharge_s passively, interruptible by stop/error.
+  3. CHARGE:
+       re-issue setcur N the latest current_setpoint_mA; confirm;
+       setmode N 1 and verify CHARGE start;
+       integrate Q_charge and E_charge during CHARGE;
+       wait for natural CHARGE_RELAX completion within timeout_charge_s.
+       Immediately write cycle=k, kind=cycle_charge with the measured
+       charge fields, BEFORE any relaxation.
+  4. COMPLETE THE MEASUREMENT CYCLE:
+       the paired discharge and subsequent charge have both completed.
+       Calculate CE and EE using this cycle's measured discharge and
+       measured subsequent charge (section 9).
+       Immediately commit exactly one cycle_summary record with both
+       phase results and both efficiencies; increment complete-cycle
+       count; update running session averages and cycle results table.
+       Completion is recorded BEFORE charge relaxation.
+  5. CHARGE RELAXATION:
+       wait relax_after_charge_s passively, interruptible by stop/error.
+       If more cycles are needed, increment k and return to step 1.
+
+A full phase is not completed merely because the timer expires, the
+current becomes small/zero, a command echo arrives, or a requested
+current is acknowledged. Use only the natural matching RELAX transition
+as described in section 4.
+
+Each active phase has its own monotonic overall deadline, using the
+appropriate per-channel timeout. Start it at the beginning of that
+phase's setcur/setmode procedure, after any preceding relaxation; it
+includes setup, command acknowledgements/retries, ramp-up and all
+time awaiting natural completion. Preparatory charge uses the charge
+timeout. The deadline is not reset by retries, live changes, zero current,
+or missing samples. The separate command acknowledgement deadlines
+still apply; the earliest failure wins. On phase timeout, stop the
+channel and close the session with kind=error.
+
+Reset the phase integrator before starting EACH active phase; never
+reset the session net counters at phase or cycle boundaries. Record
+measurement only for the confirmed phase using section 9.
+
+Relaxation after EVERY completed active phase, including initial charge
+and the final measurement charge:
+- Timer begins when the active phase's completion is observed, using a
+  monotonic deadline. Log results immediately; do not extend the wait
+  because of logging or UI delays.
+- No periodic mode commands or integration; stream and event logging
+  continue. INIT/NONE during relaxation do not restart/reset the timer.
+- User Stop, Emergency Stop, serial failure and unexpected active mode
+  may interrupt this wait. A live setcur request can be sent at any time,
+  even during relaxation; no setmode to an active mode is allowed
+  until the next scheduled active phase.
+
+Example with num_cycles=10:
+- 1 preparatory charge + its relaxation.
+- 10 measurement discharges and 10 measurement charges paired as
+  discharge -> relaxation -> charge -> relaxation.
+- 11 charges total; 10 discharges total; 21 relaxation intervals.
+- 10 cycle_summary records (CE and EE each defined if denominators
+  are nonzero). No efficiency uses the initial charge.
+- Successful session finishes after the last charge relaxation, with
+  the battery charged; then it is stopped in INIT.
+num_cycles=1 produces one valid measurement-cycle summary and session
+summary. num_cycles=0 repeats measurement cycles indefinitely after the
+single initial charge; show the running cycle index with no final count.
+
+8.4 Normal finish, cancellation and partial results
+
+After the last charge relaxation for a finite session, send setmode N -1
+and require confirmed INIT. A completed session is reported as completed
+only if the normal finish and confirmed stop both succeeded. If final
+stop is unconfirmed, report kind=error and STOP_UNCONFIRMED while
+retaining all measured results.
+
+When user stop/error occurs during an active phase, discard THAT partial
+phase for capacity.csv measurement results: do not write initial_charge,
+cycle_charge or cycle_discharge for a phase that never naturally
+completed. Do not write cycle_summary for an incomplete measurement
+cycle. Previously committed phases stay in the CSV, even if a stop occurs
+during their relaxation. A completed discharge without a completed
+subsequent measurement charge stays a phase result but is excluded from
+session statistics based on full cycles.
+
+After the measurement charge completes, the cycle is already complete.
+Stopping during its relaxation (including the final relaxation) must
+preserve that cycle's phase records and cycle_summary and include it in
+the session summary. Preparatory charge alone never counts as a full cycle.
+
+Keep continuous raw/point logs, partial accumulated values and historical
+charts for incomplete phases, including after stop/error. Do not
+retroactively delete or zero those chart values. Do not calculate a
+partial cycle efficiency or include partial results in completed-cycle
+averages.
+
+Only one finalization path may run per session. Once the cancellation
+is accepted, do not integrate new measurement samples for that session
+or finalize later phases while stopping. Keep logging raw exchange and
+record relevant post-cancel status/stop acknowledgement until session
+files are closed. For a stopped/error session write one terminal row
+(kind=stopped or kind=error), retaining context, and also a session_summary
+if at least one full measurement cycle was committed. On successful
+normal finish write the session_summary without a separate stopped row.
+Never finalize a session twice or create more than one summary.
+Mark the session closed, release its ownership and keep its last results
+and charts available. An unconfirmed hardware channel remains blocked
+even though the Python session is closed.
+
+9. COULOMETRY AND EFFICIENCY
+
+9.1 Sample selection and trapezoidal integration
+
+Use only actual telemetry records for the matching battery; never use
+setcur replies, configured current, or current/voltage from an info dump
+as measurement samples. Work with unrounded floating-point values.
+dt_s is the positive difference between monotonic reception times of
+successive valid active measurements for the SAME battery, same session
+and same uninterrupted active phase. Interleaved records from other
+channels cannot affect dt_s.
+
+Only integrate while telemetry BattState is CHARGE for a charge phase
+(including initial charge), or PRE_DIS for a discharge phase. The first
+confirmed active telemetry sample is an integration anchor; no preceding
+time is inferred. A stream record that confirms active phase start can
+serve as that first anchor. If a notification confirms start before
+telemetry arrives, still wait for the first active measurement anchor.
+
+For two such consecutive samples (I0, V0, t0) and (I1, V1, t1):
+
+    dt_s = t1 - t0
+    dQ_mAh = ((abs(I0) + abs(I1)) / 2) * 1000 * dt_s / 3600
+    P0_W = abs(I0) * V0
+    P1_W = abs(I1) * V1
+    dE_Wh = ((P0_W + P1_W) / 2) * dt_s / 3600
+
+This is trapezoidal integration of current magnitude and instantaneous
+power, NOT a rectangle approximation or product of separately averaged
+current and voltage. Voltage and measured signed current are retained
+for their live charts exactly as measured.
+
+- For CHARGE, add dQ and dE to that phase's charge totals, and ADD to
+  the session net capacity and net energy.
+- For PRE_DIS, add dQ and dE to that phase's discharge totals, and
+  SUBTRACT from session net counters.
+- Direction is decided by controller state/phase, not the current sign.
+  If measured current is negative in CHARGE or positive in PRE_DIS,
+  still integrate its magnitude according to phase and issue a warning
+  (rate-limit repetitive technical warnings). Zero current is valid.
+- Count low-current tails near the end, e.g. -0.07 A before DIS_RELAX.
+- If one or multiple measurements are missed, integrate the ENTIRE
+  interval between valid endpoints, regardless of length, provided
+  both are in the same still-active uninterrupted phase. Do not clamp
+  dt or interpolate invented samples. The single-channel stale-data
+  indication does not itself break an otherwise uninterrupted phase.
+- A known intervening non-active/wrong/unknown state, phase boundary,
+  cancellation or connection failure breaks the anchor. Do not bridge
+  that gap. Do not integrate in INIT, NONE, CHARGE_RELAX, DIS_RELAX or
+  an unknown state. Ignore nonpositive dt and invalid measurements.
+- At phase completion, do not estimate the interval between the last
+  active measurement and RELAX notification or first RELAX sample.
+  In particular, do not assume an artificial zero-current endpoint.
+- Live setcur updates do not reset the anchor or any integration totals.
+
+Track per-phase integrated interval duration T_integrated_s, the sum of
+accepted dt_s. The effective actual mean magnitude of current in mA is:
+
+    mean_current_mA = Q_mAh * 3600 / T_integrated_s
+
+When T_integrated_s=0, mean current is undefined and is stored/displayed
+empty (or N/A in UI); Q and E remain zero if no interval contributed.
+For each phase, use this measured time-weighted mean in the
+charge_current_mA/discharge_current_mA result fields, not the initial,
+last or time-weighted commanded setpoint. Raw serial.csv preserves the
+history of setcur commands. For cycle_summary copy each phase's actual
+mean current. Internal calculations do not round intermediate values.
+
+9.2 Session net counters
+
+Initialize net_capacity_mAh=0 and net_energy_Wh=0 at session creation.
+Include the preparatory charge and all later measured intervals,
+including partial phases. Add charge deltas, subtract discharge deltas,
+freeze during relaxation/idle/stop. These are signed session-relative
+balances, NOT absolute state of charge or available stored energy.
+Negative balances are valid and must be displayed. Never reset these
+counters at cycle boundaries, never clamp them to zero, and do not
+substitute per-phase-reset results on these two charts.
+
+9.3 Per-cycle efficiency
+
+Pair measurement cycle k's completed discharge with that SAME cycle k's
+subsequent completed charge. For k=1,2,..., including the first
+measurement cycle:
+
+    CE_k (%) = Q_discharge_k / Q_charge_k * 100
+    EE_k (%) = E_discharge_k / E_charge_k * 100
+
+Initial charge (cycle 0) appears in no efficiency denominator and no
+session-average metric. The preparatory charge is not a measurement
+cycle. Do not compare cycle 1 discharge with the initial charge, and
+do not shift the charge/discharge pair by one cycle.
+
+If Q_charge_k is zero, CE is undefined: store empty CSV field, display
+N/A and log a warning. Independently, if E_charge_k is zero, EE is
+undefined with the same treatment. For denominators that permit a
+valid result, retain actual calculated values even above 100%; log a
+warning rather than clamp them. A completed cycle with an undefined
+efficiency is still a completed measurement cycle.
+
+9.4 Session statistics
+
+Over ALL completed measurement cycles 1 through M, including the
+first, compute arithmetic means independently of:
+    Q_charge, Q_discharge, E_charge, E_discharge.
+
+CE_session = arithmetic mean of defined CE_k.
+EE_session = arithmetic mean of defined EE_k.
+
+Do NOT use ratios of sum of discharged/charged capacity or energy as
+the mean CE/EE. Exclude only undefined CE_k from the CE mean and only
+undefined EE_k from the EE mean. If no defined value exists for one
+metric, leave that efficiency empty (UI N/A). Initial charge,
+incomplete phases and incomplete cycles do not contribute to any of
+these averages. Update running averages after every committed cycle,
+not only on successful session end.
+
+10. FILE ORGANIZATION, CSV FORMATS AND PERSISTENCE
+
+10.1 Application and per-session log directories
+
+Create a new application-run directory at process launch, before
+Serial is opened, under the applied logs_dir:
+
+    logs/
+        app_YYYY-MM-DD_HH-MM-SS/
+            serial.csv
+            app.log
+            config_snapshot.json
+            bat_0_run_HH-MM-SS/
+                serial.csv
+                capacity.csv
+                session_config.json
+                measurements.csv
+                events.csv
+            bat_1_run_HH-MM-SS/
+                ...
+            bat_0_run_HH-MM-SS/
+                ...
+
+Append _1, _2, etc. on any name collision, including long runs that
+cross midnight; use unique session IDs based on these directories.
+Separate concurrent channels and repeated sessions of one channel.
+Use the same application directory across reconnects. Never delete
+old logs automatically. Keep only the current application-run history
+in the Web UI; previous process runs remain on disk but are not loaded
+into the UI after restart.
+
+config_snapshot.json: applied configuration at application startup,
+with passwords/auth secrets omitted. session_config.json: the
+battery's initial parameters and session ID/start timestamp, with no
+secrets. app.log: technical warnings, errors, lifecycle/connection
+and session events. No separate user activity/audit log is required.
+Never log passwords, authentication tokens, or request credentials.
+
+10.2 Serial logging (raw exchange)
+
+Both the application-run serial.csv and every session serial.csv use
+this exact header:
+
+    timestamp;direction;batnum;raw
+
+- timestamp: ISO-8601 local date/time with timezone offset and
+  millisecond precision (same timestamp convention across the logs).
+- direction: TX or RX.
+- batnum: 0, 1, 2 when recoverable; empty if not known/not attributable.
+  For TX parse the command argument where applicable; logon has no
+  batnum. For RX parse BattNum:N; bat_num:N or bat_num:<tabs>N; or the
+  battery in a recognized pure command echo. Preserve empty batnum
+  for separator lines, prompt-only lines, old startup text, etc., when
+  identity is not known.
+- raw: exact command/received line contents excluding CR/LF terminator,
+  preserving any leading prompt or echo prefix. Include echoes, prompt
+  lines, separators, info dump lines, state notifications, measurements
+  (including malformed ones), and unknown raw firmware messages.
+  Never include invented parsed text instead of raw data.
+
+The common application serial.csv contains ALL TX/RX from first port
+opening through shutdown, across every battery and reconnect, including
+initialization before the first session and periods without sessions.
+Per-battery session serial.csv contains raw traffic attributable to
+that battery during the session's lifetime, including chemistry/current/
+mode commands, telemetry, its replies and stopping sequence. Do not
+duplicate all unrelated traffic to every battery file.
+For multi-line dumps, preserve each raw line as received in the common
+log (unattributed fragment lines may have empty batnum), and associate
+the collected raw dump block with the correct session using the
+confirmed bat_num. Route only the relevant fragment lines to the
+battery's file; interleaved telemetry/events are independently routed.
+Keep original reception timestamps and ordering. If the battery ID is
+not yet known, temporarily buffer the bounded dump fragments and, only
+for a potentially affected session, relevant interleaved rows until
+the dump is resolved or the request times out. Flush that session's rows
+in original receive/transmit order, without delaying unrelated channel
+dispatch, measurement, or the common raw log. Do not retain unbounded
+traffic while waiting for a malformed dump. If a partial dump cannot
+be attributed reliably, retain it in the common log.
+Prompt-only and other unattributable traffic is not required in the
+per-battery log. Every TX is logged at actual write attempt; log any
+write failure in app.log, without implying controller receipt.
+
+10.3 Result logging (capacity.csv)
+
+Use one consistent header in this exact order (one line in the file):
+
+    timestamp;batnum;cycle;kind;charge_current_mA;discharge_current_mA;capacity_charge_mAh;capacity_discharge_mAh;efficiency_pct;energy_charge_Wh;energy_discharge_Wh;energy_efficiency_pct;duration_s;note
+
+Field semantics:
+- efficiency_pct = coulombic efficiency CE (preserve the existing
+  column name); energy_efficiency_pct = energy efficiency EE.
+- cycle: 0 for initial_charge and session_summary, integer k>=1 for
+  measurement phases and summaries; error/stopped uses the current
+  cycle (0 during preparation).
+- duration_s: elapsed monotonic time FROM SESSION START to this row,
+  not a phase length or per-interval integration time. Session summary
+  duration is total session elapsed at finalization.
+- note: structured human-readable key=value elements separated by
+  semicolons when needed; standard CSV quoting protects this field.
+
+Allowed kind values and required content:
+- initial_charge (cycle=0): charge_current_mA, capacity_charge_mAh,
+  energy_charge_Wh; leave discharge and efficiency fields empty.
+  note=preparatory_charge.
+- cycle_discharge (k>=1): discharge_current_mA,
+  capacity_discharge_mAh, energy_discharge_Wh; charge and efficiency
+  fields empty.
+- cycle_charge (k>=1): charge_current_mA, capacity_charge_mAh,
+  energy_charge_Wh; discharge and efficiency fields empty.
+- cycle_summary (k>=1): both actual mean current fields, both
+  capacities, both energies, defined CE and EE. If an efficiency is
+  undefined leave that field empty and indicate the reason in note;
+  never exclude cycle 1 merely because its index is 1.
+- session_summary (cycle=0): both actual current fields empty;
+  arithmetic mean charge/discharge capacities, energies, CE and EE
+  computed from the completed measurement cycles per section 9.
+  note=cycles=M (number actually completed, even after early
+  stop/error). May add defined CE/EE counts or undefined-efficiency
+  diagnostic keys. Write this row exactly once if M>=1; omit if M=0.
+- stopped / error: capacity, energy, efficiency and current fields
+  empty. note=reason=<reason>;phase=<phase>;cycle=<k>.
+  For chemistry mismatch, include expected=<cfg>;got=<reply>.
+  Preserve other relevant failure details (e.g. original_reason=...
+  for stop_unconfirmed). Write exactly one terminal error/stopped row
+  when appropriate, followed by session_summary if M>=1.
+Successful normal completion needs no error/stopped row.
+
+Commit initial_charge, cycle_charge and cycle_discharge immediately
+at natural phase completion, before relaxing. At completion of the
+measurement charge write cycle_summary immediately after its phase
+row. Use original completion event time for the measurement/summary
+rows; use finalization time for terminal and session-summary rows.
+Do not write a phase-result row for a partial phase or write cumulative
+net values into the result columns.
+
+Formatting for result CSV:
+- UTF-8, semicolon delimiter, decimal point, standard CSV quoting.
+- Capacity (mAh): 3 decimal places; actual mean current (mA): 3.
+- Energy (Wh): 6 decimal places.
+- Efficiency (%): 3 decimal places.
+- duration_s: 3 decimal places; timestamps with milliseconds.
+- Missing/undefined fields are empty, not zero or literal "None"/"NaN".
+- Round only at serialization/display, not during integration or
+  intermediate averaging.
+
+All CSVs open in append mode with header written once per file; use
+Python csv writer (newline handling appropriate on Windows/Linux),
+and flush each appended row. Protect each file from concurrent writes.
+File open/write/flush failures must be surfaced, not silently lose
+measurements. If persistence essential for an active session fails,
+stop that session and report the error; if the common mandatory raw
+log fails, stop affected active sessions, disable new sessions and
+report degraded operation rather than running silently without logging.
+Handle logging failures without recursively depending on the failed log.
+Keep available files/readable partial data and identify any unavailable
+outputs; do not guarantee a terminal CSV row if the file cannot be
+written.
+
+10.4 Durable chart point and event CSVs
+
+Keep a compact per-session measurements.csv to allow whole-session
+chart loading even after older points fall out of the ring buffer.
+Use the same CSV encoding/format rules, one row per valid session
+telemetry record and an initial zero-net anchor. Header:
+
+    timestamp;elapsed_s;batnum;cycle;phase;batt_state;voltage_V;current_A;pwm;net_capacity_mAh;net_energy_Wh
+
+elapsed_s is monotonic time since session start (seconds); use
+millisecond precision. Use enough numeric precision for recorded raw
+measurements and displayed cumulative counters (do not use rounded CSV
+values as inputs to the live integrator). Anchor row has zero net
+capacity/energy and empty voltage/current/PWM unless a sample exists at
+that instant. Include records throughout the session, including idle/
+relaxation; during stopping preserve measurement telemetry with the
+frozen net counters. Keep all actually accumulated partial values.
+This file is a historical point record, not a phase-result table.
+
+Record session timeline annotations independently in events.csv:
+
+    timestamp;elapsed_s;batnum;cycle;phase;event;detail
+
+Use event kinds for session start/end, requested/confirmed phase start,
+phase completion, relaxation start/end (including cancellation), cycle
+completion, firmware state transitions and stop/error. Include source/
+target/details where relevant. These events support faithful historical
+phase markers and relaxation shading. Do not infer completion solely
+from raw state when loading past plots.
+
+The common serial.csv and battery-specific serial.csv remain the complete
+raw source and must never be replaced by derived point/event files.
+The derived CSVs are the authoritative historical UI representation of
+the net counters and phase timeline, avoiding re-integrating raw traffic
+across a missed event, a cancelled phase, or an already completed phase.
+All session files, including snapshots and chart data, are retained on
+disk and included in that session's ZIP download.
+
+11. INTERACTIVE CLI
+
+English stdin CLI with short help, operated by the trusted local
+operator. The CLI uses the same service methods/state machine as the
+Web UI, not direct serial writes. Commands (case-insensitive command
+names are acceptable):
+
+    help                brief command list (no help subtopics)
+    start <batnum>      start one battery (0, 1, 2)
+    start all           submit independent starts to eligible batteries
+    stop <batnum>       stop one active session
+    stop all            normal stop of all active sessions
+    estop               Emergency Stop for all three hardware channels
+    retry stop <batnum> retry unconfirmed stop on one channel
+    status              display current application/channel/session status
+    quit                begin normal confirmed-stop shutdown
+
+When relevant, offer explicit Retry Stop / Force Exit while shutdown
+is pending. No reset estop and no CLI command should forward arbitrary
+firmware text to the device. CLI status is purely application state.
+Reject invalid battery IDs/arguments with clear feedback.
+Duplicate start -> "bat N already running". Report each Start/Stop All
+outcome. Mirror key technical events to stdout, including port/baudrate,
+connection status, session start/finish, timeouts, command failures,
+stale/unconfirmed state, and final stop result. Do not block the rest
+of the application waiting for stdin input.
+
+Entrypoint:
+    python -m battery_cycler --config config.json
+    python -m battery_cycler --config config.json --no-cli
+
+--config may default to config.json. --no-cli skips interactive stdin
+and supports continuous unattended process operation from a local
+server/Raspberry Pi, with authenticated browser controls and signal
+handling. Keep stdout technical status output in either mode.
+Ctrl+C and quit follow section 6.6; normal shutdown does not send
+logon 0.
+
+12. WEB AUTHENTICATION AND AUTHORIZATION
+
+Provide mandatory authentication with two roles: Admin and Viewer.
+Provide one admin account and one viewer account in config.json.
+Usernames/passwords are manually specified in config.json as plain text
+(as in section 7.1); this is an explicit requirement, not hashed password
+storage. Validate unique nonempty usernames, nonempty passwords, allowed
+roles and presence of both distinct roles. Do not expose password
+change or user-management UI.
+
+HTTP only. No HTTPS requirement, generated certificates, TLS setup
+or Internet deployment. Passwords and HTTP session credentials can be
+intercepted on an untrusted network; file access exposes plaintext
+passwords. This is a trusted-LAN application. Warn about both risks in
+README. Do not expose it directly to the Internet. Require replacement
+of example passwords before binding to a network-accessible address
+(including 0.0.0.0); fail with an actionable setup message otherwise.
+Loopback-only setup with the example values may be allowed with an
+explicit local warning. Never use an authentication bypass.
+
+Use an authenticated session-based login form and logout. Default
+session lifetime: 24 hours (auth.session_hours, positive). Expire and
+invalidate sessions server-side; logout invalidates the session token.
+Use cryptographically random opaque session identifiers stored server-side
+and HttpOnly/SameSite cookies; do not put credentials/session tokens in
+URL query strings or WebSocket URLs. Use suitable CSRF protection for
+state-changing browser requests, validate WebSocket Origin/authentication,
+enforce session expiry for ongoing connections, and rate-limit failed
+login attempts (for example 5 failed attempts per user/client within
+60 s and a 60 s cooldown). These are implementation defaults, not hardware
+protocol timeouts. Avoid leaking which username exists or revealing
+passwords in logs, error responses, telemetry, config API, snapshots or
+ZIP files. Do not expose arbitrary local file paths or log directory
+traversal. All controls must be authorized SERVER-SIDE, not just hidden
+in the browser.
+
+Role matrix:
+
+    Function                               Admin       Viewer
+    Login/logout                           yes         yes
+    Display live state/charts/results       yes         yes
+    View current-run history/raw log        yes         yes
+    Download CSV and session ZIP            yes         yes
+    Start/Start All                         yes         no
+    Normal Stop/Stop All                    yes         no
+    Change live current/config              yes         no
+    List serial ports for settings          yes         no
+    Retry Stop                              yes         no
+    Emergency Stop                          yes         yes
+    Confirm pending Force Exit              yes         no
+
+Viewer can issue Emergency Stop for safety, but cannot start or alter
+sessions, write settings, or force process exit. No reset emergency
+button is needed because Emergency Stop has no persistent latch.
+Use the same permissions for any equivalent REST and WebSocket actions.
+Authenticate all data pages, file downloads, status/history/config
+endpoints, and telemetry WebSocket; public assets and login may be
+unprotected but must contain no private data. Do not leak data before
+authentication. Store no separate user-action audit trail (technical
+session events are still recorded as specified in app.log).
+Do not write access logs containing credentials or secret tokens.
+Protect config.json, backups and any local auth state from direct
+static-file serving.
+
+13. WEB INTERFACE — ENGLISH, LIGHT THEME, OFFLINE CLIENT
+
+13.1 Overview
+
+FastAPI + Uvicorn, one responsive dashboard page after login, with
+English-only labels and light theme. Web host/port from config, default
+0.0.0.0:8000. Include all Chart.js assets and required time-scale,
+annotation/zoom plugins (or equivalent local compatible assets) in the
+project; no CDN, remote fonts, external JavaScript, or runtime Internet
+dependency. The README may describe obtaining dependencies during
+installation; browser operation must be offline-capable on the LAN.
+Use Chart.js for charts.
+
+Header:
+- "Port: /dev/ttyACM0 @ 115200" or actual configured/applied connection.
+- Web port, application version, global serial status, notices such as
+  Connecting, Ready, Degraded, Reconnecting, Shutting down.
+- Start All, Stop All (admin); Emergency Stop (admin and viewer; make
+  it easy to identify and use, never wait on a long UI confirmation).
+- Settings (admin), authenticated role/name, Logout.
+- Readiness and critical stop-unconfirmed alerts remain conspicuous
+  independently of currently selected historical plot.
+
+13.2 Layout per battery (0, 1, 2)
+
+Create one HORIZONTAL row for each battery: LEFT information/control
+column and RIGHT column with FOUR vertically stacked charts. At viewport
+width below 1000 px, stack the info above the charts. No PWM chart
+and no additional per-cycle bar chart.
+
+Info block:
+- Channel/BattNum, actual firmware chemistry from last valid matched
+  info dump and configured chemistry when needed to distinguish them.
+- Firmware-reported voltage threshold diagnostics (max_lim_voltage,
+  min_lim_voltage, cycle_max_voltage, cycle_min_voltage) and pwm_max
+  may be shown read-only as reported; never use them for control.
+- Connection availability, session status, firmware BattState, phase
+  (including initial charge and relaxation), cycle index / total.
+  Show preparation as cycle 0; show infinity/unlimited for num_cycles=0.
+- Real-time measured voltage (V), signed current (A), PWM and actual
+  vs requested current distinction. Update live telemetry whenever
+  received even when no session runs. Show sample age, STALE DATA
+  when appropriate, and unknown/unconfirmed hardware state distinctly.
+- Session duration HH:MM:SS, remaining relaxation countdown, last
+  completed phase capacity/energy, latest cycle CE/EE, running
+  measurement-cycle means for charge/discharge mAh and Wh and CE/EE.
+  During preparation or before any full measured cycle, averages are
+  N/A. Show undefined current/efficiencies as N/A.
+- Current setpoint and live current change (admin). Acknowledge actual
+  command result, do not claim a save before it succeeds.
+- Start, Stop, Retry Stop when needed (admin). Server decides
+  availability; disable/label controls during connection initialization,
+  blocked channel, conflicting operation, or when inappropriate to
+  current session state. Controls apply to the actual live channel,
+  never to historical session records.
+- Battery settings editor for every per-channel parameter from section 7,
+  distinguishing active-session parameters from defaults for the next
+  session. Explicit save, validation errors and command/persistence
+  outcomes.
+- Time-window selector: "Last 5 min", "Last 15 min", "Last 1 h",
+  "Whole session". Default Last 15 min during active session; Whole
+  session for closed session.
+- Select a session belonging to this battery from the CURRENT application
+  run. Auto-select the current session on a new start (or allow explicit
+  history selection); after closure retain last plots unless user selects
+  another current-run session. Numeric live telemetry remains current
+  even while historical plots are selected. Identify the selected
+  session prominently.
+- Download capacity.csv, Download serial.csv and Download session ZIP
+  for the selected session. Include all session files in ZIP; no
+  credentials, unsanitized settings or unrelated session files.
+
+13.3 Settings and history
+
+Admin global settings form: serial port (available port dropdown plus
+manual entry), baudrate, Web host/port, logs directory, reconnect
+interval and readiness delay. Show "restart required" for changes not
+yet applied. No Web Restart Application button. Passwords are configured
+by manually editing config.json, not shown or edited here.
+
+Add a per-session cycle results table for the selected session:
+    Cycle | Charge (mAh) | Discharge (mAh) |
+    Charge (Wh) | Discharge (Wh) | CE (%) | EE (%)
+Show measured actual mean currents when useful. Only full measurement
+cycles are efficiency rows, including cycle 1. Show initial_charge
+separately as preparatory measurement, excluded from means/CE/EE.
+Incomplete and completed individual phases are accessible in history
+even if there is no cycle_summary for them.
+
+Add a history table for the last 200 capacity.csv rows aggregated from
+sessions created in the CURRENT application-run directory. Sort by
+timestamp descending and identify the battery, session directory/ID,
+cycle, kind, measured metrics, elapsed duration and note. Show local
+timestamp HH:MM:SS with full ISO timestamp in tooltip; preserve full
+timestamp in downloads. Include preparatory, phase, cycle, session and
+stopped/error rows. Do not import older application-run directories.
+Maintain current-run metadata/history even across Serial reconnects.
+
+13.4 Common Serial log panel
+
+Single common panel showing the latest 200 lines from the application's
+serial.csv (not one arbitrarily selected battery's file).
+- Filter: All / Battery 0 / Battery 1 / Battery 2 (optional separate
+  unassigned traffic filter). Battery filter selects attributable lines,
+  not unrelated traffic. For dumped lines with known attribution after
+  parsing, support the filter using that metadata while preserving the
+  raw log. In All view show unassigned and startup traffic too.
+- Timestamp HH:MM:SS, TX/RX direction with distinct colors, BattNum when
+  known, raw text (rendered safely as text, not HTML).
+- Auto-scroll to bottom when following live log; allow user to inspect
+  preceding displayed lines without forced jump.
+- Provide common serial.csv download for current application run.
+- Session-specific serial.csv and ZIP downloads remain available from
+  each selected session.
+
+13.5 Realtime update model
+
+WebSocket with all routine state/chart/history/serial-panel updates
+batched at one shared 1 Hz tick, not one browser push per serial record.
+Collect every accepted raw sample in logs/buffers even if several arrive
+between ticks. Use incremental batches and appropriate session IDs/
+sequence or cursor information to avoid duplicate points and allow
+re-sync on page reload/reconnect. On browser connection provide a
+complete authorized initial state/history snapshot and permit explicit
+history queries. Command submission/result responses and user-requested
+downloads/history requests need not wait for the next 1 Hz tick.
+UI shows lost WebSocket connection and reconnects/resynchronizes;
+server session operation does not depend on a browser staying connected.
+
+14. LIVE AND HISTORICAL CHARTS
+
+Provide exactly FOUR Chart.js charts per battery, stacked vertically:
+1. Voltage versus time (V).
+2. Signed Current versus time (A).
+3. Energy net-stored versus time (Wh), session-relative cumulative.
+4. Capacity net-stored versus time (mAh), session-relative cumulative.
+
+Energy/capacity data follow section 9 exactly, include the preparatory
+charge, may become negative and never reset within a session. Voltage
+and current reflect actual stream measurements, not commanded setpoint
+or info replies. Present no made-up values for absent measurements.
+When no session has ever run, numeric telemetry still updates; charts
+may be empty until a session exists. After session end keep last
+session charts visible and frozen (live numeric telemetry still updates).
+Historical selection does not affect the ongoing live session.
+
+Time axes:
+- Synchronize visible x-axis time ranges across all four charts for a
+  battery, including selector changes, mouse zoom, pan and Reset Zoom.
+  Use common time coordinates based on session timestamps/elapsed_s.
+- Add zoom/pan via local assets and Reset Zoom to restore selected
+  window. Update synchronized chart ranges without recursion/feedback.
+- Window selectors (5m / 15m / 1h / all) apply to the active or chosen
+  historical session. For an active session follow the live end when
+  appropriate; do not force the user's zoomed historical view to jump.
+  For a closed session the window is relative to that session's end.
+- Readable axis labels and tooltips; do not imply values are absolute
+  stored battery energy or state of charge.
+
+Source and scalability:
+- Keep a bounded in-memory ring buffer for each battery's current/latest
+  session for recent chart points (timestamp, elapsed, V, I, PWM, state,
+  phase/cycle, net capacity, net energy); choose/document a finite
+  capacity, e.g. 3600 samples per battery. Release prior-session buffers
+  when superseded; retain their metadata and use durable CSV for history.
+  Persist the full timeline in measurements.csv and events.csv before
+  dropping old in-memory data. Do not allocate an unbounded list of all
+  measurements. Maintain running statistics with cumulative sums/counts
+  of completed cycle metrics; use the result file for older cycle rows.
+- When the requested window exceeds retained recent buffer points,
+  load the necessary historical points from the corresponding CSV.
+  Use the current-run session registry to resolve files. On page
+  reload and on selecting an earlier session from this same process,
+  restore plots from durable point/timeline files and any appropriate
+  in-memory recent data without duplicating points.
+- Perform server-side time-bucket downsampling (min/max/representative
+  average or equivalent envelope) to about 2000 displayed points PER
+  chart for long requested windows. Preserve ordering, major peaks,
+  endpoints, phase boundaries and relaxation information. Raw CSV
+  is not downsampled. Avoid loading entire large CSVs into memory for
+  downsampling; stream/bound processing and handle file appends safely.
+- Draw vertical markers for phase and cycle boundaries, state transition
+  markers, and shaded charge/discharge relaxation regions based on
+  events.csv/the live timeline. A passive relaxation that continues
+  after firmware INIT is still shaded until the scheduled/actual
+  relaxation end. Distinguish preparatory charge from measured cycles.
+  Show partial relaxation end/cancellation accurately.
+- Reuse the one-second WebSocket batching while keeping point/event
+  data independent of Web client presence. Web disconnect must not
+  interrupt the hardware or data logging.
+
+15. ERROR HANDLING SUMMARY
+
+Fatal to the affected session (record kind=error when possible,
+alert CLI/Web and attempt confirmed stopping if Serial permits):
+- phase_timeout (specify charge, initial_charge or discharge);
+- chemistry_timeout / chemistry_mismatch / invalid chemistry reply
+  at session start;
+- current_ack_timeout (including live setpoint change);
+- phase_start_timeout;
+- unexpected_active_state (especially activation during relaxation);
+- stop_unconfirmed;
+- critical session logging/other internal failures that make the
+  measurement/control session invalid.
+
+Fatal link-wide (all affected sessions end; no automatic resume):
+- serial_disconnect / physical port error;
+- stream_timeout (valid telemetry missing from all three channels
+  for 10 s). Attempt stops if still possible and reconnect as described.
+
+Nonfatal by themselves:
+- unparseable/unknown firmware text (raw-log it; no invented ERR parsing);
+- unknown BattState: warning, do not falsely confirm/end/integrate;
+- sign inconsistent with active phase: warning, integrate by phase;
+- zero/undefined efficiency denominator, or measured efficiency >100%;
+- stale telemetry limited to one or two channels;
+- firmware INIT/NONE during a passive relaxation;
+- startup/reconnect chemistry mismatch or timeout for a stopped channel;
+- diagnostic info timeout;
+- invalid user configuration input: reject change and report to user,
+  without altering the existing valid configuration.
+
+On an unconfirmed stop, show a distinct per-channel blocking status and
+alert that Arduino might remain active; never show an unverified stop
+as success. Record actual terminal reasons and phase/cycle context;
+preserve full measured cycles in partial/error sessions.
+After error, a new explicit Start is required, subject to readiness
+and confirmed-stop rules. No hidden automatic session restarts.
+
+16. PROJECT OPERATIONS AND PRESENTATION
+
+Use platform-independent paths, explicit UTF-8 encoding, standard
+CSV quoting, correct line endings, and no Windows-only shell assumptions
+in the Python package. Installation scripts should create/use a local
+virtual environment and install declared dependencies; run scripts should
+launch the package with config.json and allow convenient argument passing
+including --no-cli. Package static assets so an installed package serves
+them without depending on its current working directory. Ensure README
+explains where logs/config are written, port selection, changing
+passwords manually BEFORE LAN access, Admin/Viewer capabilities, safe
+shutdown, the lack of a hardware watchdog, HTTP/plaintext limitations,
+zero current/infinite cycle settings, first-charge semantics, all CSV
+columns, recovery behavior and known serial correlation limits.
+
+Display all durations, serial-log timestamps and history row times in
+English UI as HH:MM:SS; allow hours to exceed 24 for long elapsed
+durations. Show full local ISO-8601 timestamp with timezone in tooltip
+where relevant. CSV duration is numeric seconds, not HH:MM:SS.
+Measured numeric values and calculated percentages must have units
+(mA/mAh/Wh/V/A/%) and sensible readable formatting. Keep the four
+charts legible across desktop/mobile widths. No external network
+assets and no Russian labels in the UI.
+
+17. REQUIRED DELIVERY REVIEW / ACCEPTANCE CRITERIA
+
+Before delivering, inspect the implementation and verify it satisfies
+all following requirements. These are review scenarios and manual
+acceptance criteria, NOT a request to create automated tests or a
+simulator. Hardware-dependent behavior is subject to real controller
+verification by the operator.
+
+A. Protocol and parallel operation
+- A single reader is running before logon, setchem or stop is sent.
+- CR/LF, echo+reply on one line, leading prompt, state notifications,
+  current acknowledgement, braces and old boot text are correctly
+  handled. A dump does not swallow interleaved telemetry from any
+  battery. All RX and TX are raw logged.
+- A setcur reply with a valid matching bat_num and a regulated current
+  different from request is accepted; only the stream feeds coulometry.
+- Global writes use at least 100 ms spacing. Concurrent sessions,
+  diagnostics and Web clients cannot cross-route replies or read
+  directly from the port.
+- logon 1 is sent once per connection, never logon 0 or obsolete commands.
+
+B. Cycling logic and result timing
+- For 10 measurement cycles, exactly one preparation charge, ten
+  measured discharges and ten measured charges are scheduled, in that
+  order, with 21 relaxations on normal completion, and ten cycle
+  summaries. For 1 cycle, CE and EE include that cycle; for 0, the
+  measurement loop is unlimited after one preparation charge.
+- Preparation charge is measured/logged, its net deltas are included
+  in charts, but it never contributes to efficiency or means.
+- Measured cycles pair each discharge with the following charge.
+- Every finished phase is recorded before its relaxation; the last
+  completed measurement charge commits that cycle before its relaxation.
+  No double-counting when change notification and stream both report
+  the transition. A stop in that relaxation preserves the completed cycle.
+- Partial active phase produces no phase-result row and no incomplete
+  cycle summary. Its measured chart data remain accessible. A session
+  stopped mid-run after M full cycles has exactly one terminal row
+  and one summary for those M cycles; M=0 has no session_summary.
+
+C. Numeric semantics
+- For illustrative consecutive active samples 2 A at 3 V and 4 A at
+  4 V one second apart, dQ=0.833333... mAh and dE=0.003055555... Wh.
+  Use the actual integration formula, full precision until output
+  rounding. First sample alone adds zero; no final invented zero sample.
+- Opposite sign uses magnitude and phase-directed net change with
+  warning. A missing measurement between valid uninterrupted active
+  samples uses full dt; no integration across known inactive state,
+  phase change, cancellation or reconnect.
+- Actual mean current uses Q and integrated time; zero integrated
+  time leaves current undefined. Live setcur preserves integration
+  and phase timers, and accepts 0 mA.
+- CE and EE independently handle zero denominator, retain >100%
+  values, and average defined per-cycle ratios (not ratio of sums).
+  All means omit preparatory and incomplete cycles.
+
+D. Control and link handling
+- Startup and reconnect stop all three channels first, with four
+  total sends maximum per stop at 2 s waits unless confirmed sooner.
+  Fresh stream INIT is a valid fallback. Failed stop blocks only its
+  channel; other confirmed channels remain operable. Retry Stop can
+  restore that blocked channel.
+- setchem is checked before any active phase; setcur and active
+  setmode wait 2 s per send with up to 3 total sends and error-stop on
+  failure. Stop/cancel preempts queued normal operations.
+- Emergency Stop stops all three regardless of sessions, including
+  Viewer invocation, with no reset latch; no new start while it is
+  executing. Normal Stop N does not affect other running channels.
+- One/two stale channels do not alone cause reconnect or stop; loss
+  of all three streams for 10 s or physical Serial failure closes
+  active sessions. Reconnect same port every configured interval
+  (default 5 s), stop/initialize again and never auto-resume.
+- Normal quit/Ctrl+C tries confirmed stopping and exposes explicit
+  retry/Force Exit choice if any hardware stop remains unconfirmed.
+  Port closure alone is never shown as a stop confirmation.
+
+E. Configuration, auth and UI
+- Global settings and next-session defaults persist atomically with
+  a backup; live current is the only active parameter mutable, even
+  during relaxation. Global settings require manual restart.
+- Changing chemistry through settings does not immediately command
+  an idle or active battery; next new session performs setchem.
+- Admin/Viewer are correctly enforced on server routes and socket
+  actions. Both can Emergency Stop and download; Viewer cannot
+  start, normal-stop or edit configuration. Authentication expires
+  after 24 h by default; logout and throttling function. Default
+  passwords are not accepted for network-accessible operation.
+- Web bind failure is explicit before device commands. All UI is
+  light-theme English and works with no external Internet access.
+- Four charts per battery, synchronized zoom/window, full session
+  accessible past ring buffer eviction, ~2000 displayed points per
+  chart, session selection and history only for current process run.
+  No PWM/bar chart. Last 200 common serial lines with battery filter,
+  separate session results, running CE/EE averages and relaxation
+  countdown. Browser updates are batched at 1 Hz.
+- Application-wide and separate channel/session logs, UTF-8 CSV,
+  correct raw quoting, timestamps and precision. No credential leaks
+  in snapshots/API/downloads. ZIP includes all files for one selected
+  session. Existing logs are not automatically deleted.
+- README, scripts, packaging, version and --no-cli mode are complete;
+  no automated test suite or separate simulator is delivered.
+
+18. NON-NEGOTIABLE RESTRICTIONS / DO NOT
+
+- Do not use removed chrgdis, conn, firmware status or logon 0 commands,
+  even during error handling, initialization or shutdown.
+- Do not implement Arduino firmware changes, hardware watchdog,
+  Python-side voltage-limit control, or control measurements from
+  removed configuration fields.
+- Do not treat command echoes, a prompt, setcur current value or info
+  dump measurements as coulometry data or an Active/INIT acknowledgement.
+- Do not introduce the nonexistent DISCHARGE firmware state.
+- Do not pause or reset a phase deadline due to zero/setpoint changes.
+- Do not integrate during relaxation or in INIT/NONE; do not fabricate
+  endpoint samples or cap long valid active-state sample gaps.
+- Do not reset session net values except at new session start.
+- Do not start measurement cycles with charge, exclude their first
+  completed cycle, count a preparatory discharge, or use preparation
+  charge as an efficiency denominator.
+- Do not defer phase or cycle results until after relaxation or save
+  partial active phases as completed measurements.
+- Do not send new active commands after session cancellation or bypass a
+  channel's unconfirmed stop.
+- Do not automatically resume sessions after reconnect, choose a
+  different serial device, or restart the application from the Web UI.
+- Do not claim safety after lost Serial; the MCU can remain active.
+- Do not use an Internet CDN, require HTTPS, add password changes via
+  Web, persist user audit logs, automatically delete historical files,
+  or load previous process runs into the UI.
+- Do not add a PWM chart, per-cycle bar chart, tests, or Arduino simulator.
+- Do not leave TODOs or rely on undocumented behavior to resolve any
+  requirement that is specified in this document.
+
+END OF BATTERY CYCLER v6 SPECIFICATION
