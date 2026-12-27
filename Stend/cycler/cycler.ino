@@ -11,6 +11,9 @@
 #include "cli.h"
 #include "battery.h"
 
+#define PWM_MAX    100u
+#define CURRENT_MAX    3000u // мА
+
 typedef struct
 {
   uint16_t raw;
@@ -276,7 +279,7 @@ void BatteriesInit(battery_t *bat, battery_t *bat1, battery_t *bat2)
   bat->current = 0;
   // bat->target_current = 1.0f;
   bat->pwm = 0;
-  bat->pwm_max = 1000;
+  bat->pwm_max = PWM_MAX;
 
   bat->routine_millis = millis();
   bat->relax_mesure = 0; // ChargeMeasureLength // Длительность выдержки перед измерением напряжения, с
@@ -678,8 +681,8 @@ static void CliBattSetCurrent(int argc, char *argv[])
 
   if(b_bat != nullptr)
   {
-    if(cur > 4000)
-      cur = 4000;
+    if(cur > CURRENT_MAX)
+      cur = CURRENT_MAX;
     if(cur < 0)
       cur = 0;
     curf = cur;
@@ -689,7 +692,7 @@ static void CliBattSetCurrent(int argc, char *argv[])
     Batteries[bat_num]->cycle_discharge_current = curf;
 
     Serial.print(F("bat_num:")); Serial.print(bat_num);
-    Serial.print(F("bat_conn:")); Serial.print(curf);Serial.println(F("mA"));
+    Serial.print(F("; bat_current:")); Serial.print(curf);Serial.println(F("A"));
   }
 }
 // ----------------------------------------------------------------------------
