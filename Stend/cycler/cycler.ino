@@ -11,8 +11,9 @@
 #include "cli.h"
 #include "battery.h"
 
-#define PWM_MAX    100u
-#define CURRENT_MAX    3000u // мА
+#define PWM_MAX          100u
+#define CURRENT_MAX      3000u // мА
+#define BAT_TYPE_DEFAULT BAT_FE
 
 typedef struct
 {
@@ -145,10 +146,15 @@ void MeasureVoltage()
   mes_period = millis();
 
   V_Bat0.raw = analogRead(U0);
+  delay(10);
   V_Bat1.raw = analogRead(U1);
+  delay(10);
   V_Bat2.raw = analogRead(U2);
+  delay(10);
   I_Bat0.raw = analogRead(I0);
+  delay(10);
   I_Bat1.raw = analogRead(I1);
+  delay(10);
   I_Bat2.raw = analogRead(I2);
 
   for(uint8_t i = 0; i < AdcChannelsSize; ++i)
@@ -318,9 +324,9 @@ void BatteriesInit(battery_t *bat, battery_t *bat1, battery_t *bat2)
   bat2->get_voltage     = GetVoltageBatt2;
   bat2->get_current     = GetCurrentBatt2;
 
-  BatteryChemistryInit(bat, BAT_FE);
-  BatteryChemistryInit(bat1, BAT_FE);
-  BatteryChemistryInit(bat2, BAT_FE);
+  BatteryChemistryInit(bat, BAT_TYPE_DEFAULT);
+  BatteryChemistryInit(bat1, BAT_TYPE_DEFAULT);
+  BatteryChemistryInit(bat2, BAT_TYPE_DEFAULT);
 
   BatteryInfoPrint(bat);
   BatteryInfoPrint(bat1);
