@@ -1,31 +1,16 @@
 {
-  "port": "/dev/ttyACM0",
   "baudrate": 115200,
-  "serial_ready_delay_s": 2,
+  "logs_dir": "logs",
+  "port": "COM6",
   "reconnect_interval_s": 5,
+  "serial_ready_delay_s": 20,
   "web_host": "0.0.0.0",
   "web_port": 8000,
-  "logs_dir": "logs",
-  "auth": {
-    "session_hours": 24,
-    "users": [
-      {
-        "username": "admin",
-        "password": "CHANGE_ME_ADMIN",
-        "role": "admin"
-      },
-      {
-        "username": "viewer",
-        "password": "CHANGE_ME_VIEWER",
-        "role": "viewer"
-      }
-    ]
-  },
   "batteries": [
     {
       "batnum": 0,
       "chemistry": "LION",
-      "normal_current_mA": 1000,
+      "normal_current_mA": 3000,
       "num_cycles": 10,
       "relax_after_charge_s": 300,
       "relax_after_discharge_s": 300,
@@ -34,8 +19,8 @@
     },
     {
       "batnum": 1,
-      "chemistry": "FER",
-      "normal_current_mA": 1000,
+      "chemistry": "LION",
+      "normal_current_mA": 3000,
       "num_cycles": 10,
       "relax_after_charge_s": 300,
       "relax_after_discharge_s": 300,
@@ -44,13 +29,28 @@
     },
     {
       "batnum": 2,
-      "chemistry": "NMC",
-      "normal_current_mA": 1000,
+      "chemistry": "LION",
+      "normal_current_mA": 3000,
       "num_cycles": 10,
       "relax_after_charge_s": 300,
       "relax_after_discharge_s": 300,
       "timeout_charge_s": 14400,
       "timeout_discharge_s": 14400
     }
-  ]
+  ],
+  "auth": {
+    "session_hours": 24,
+    "users": [
+      {
+        "username": "admin",
+        "password": "1234",
+        "role": "admin"
+      },
+      {
+        "username": "viewer",
+        "password": "1234",
+        "role": "viewer"
+      }
+    ]
+  }
 }

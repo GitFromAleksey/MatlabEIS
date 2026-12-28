@@ -407,7 +407,14 @@ class Engine:
                 self.cv.wait(0.2)
 
     def _initialize(self, link):
-        link.ready.wait(float(self.applied["serial_ready_delay_s"]))
+        deadline = time.monotonic() + float(self.applied["serial_ready_delay_s"])
+        while not link.ready.is_set():
+            if link.failed.is_set() or self.exit_event.is_set() or self.shutdown_requested:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            link.ready.wait(min(remaining, 0.1))
         if not self._logon(link):
             return
         # Stop all hardware, concurrently (global wire pacing still applies).
